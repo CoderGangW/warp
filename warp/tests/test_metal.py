@@ -169,6 +169,149 @@ def function_kernel(x: wp.array[float], y: wp.array[float], out: wp.array[float]
     out[i] = square_plus(lo, hi) + float(triangle_number(i % 6))
 
 
+@wp.struct
+class Sphere:
+    center: wp.vec3
+    radius: float
+    offsets: wp.array[float]
+
+
+@wp.func
+def sphere_distance(sphere: Sphere, point: wp.vec3):
+    return wp.length(point - sphere.center) - sphere.radius
+
+
+@wp.kernel
+def vector_math_kernel(
+    a: wp.array[wp.vec3],
+    b: wp.array[wp.vec3],
+    scale: float,
+    offset: wp.vec3,
+    out: wp.array[wp.vec3],
+    scalars: wp.array[float],
+):
+    i = wp.tid()
+    u = a[i]
+    v = b[i]
+    w = wp.cross(u, v) * scale + wp.normalize(u) - v / 2.0 + offset
+    w = wp.cw_mul(w, wp.vec3(1.0, 2.0, 3.0)) + wp.max(u, v) - wp.min(u, v) + wp.abs(-u)
+    w[0] = w[0] + u[2]
+    w[1] += wp.length_sq(v)
+    out[i] = w
+    head = u[0:2]
+    scalars[i] = wp.dot(u, v) + wp.length(u) + wp.length(head) + u[-1]
+
+
+@wp.kernel
+def matrix_math_kernel(
+    m: wp.array[wp.mat33],
+    v: wp.array[wp.vec3],
+    out_m: wp.array[wp.mat33],
+    out_v: wp.array[wp.vec3],
+    out_s: wp.array[float],
+):
+    i = wp.tid()
+    a = m[i]
+    x = v[i]
+    b = wp.transpose(a) @ a + wp.outer(x, x) + wp.diag(x) + wp.skew(x) + wp.identity(n=3, dtype=float) * 2.0
+    b[0, 1] = b[1, 0] - a[2, 2]
+    b[2] = b[2] + x
+    out_m[i] = b - a / 2.0
+    out_v[i] = a @ x + x @ a + b[1] + a[:, 1] + wp.get_diag(a)
+    out_s[i] = wp.determinant(a) + wp.trace(a) + a[1, 2]
+
+
+@wp.kernel
+def quaternion_kernel(
+    q: wp.array[wp.quat],
+    v: wp.array[wp.vec3],
+    out_v: wp.array[wp.vec3],
+    out_q: wp.array[wp.quat],
+    out_m: wp.array[wp.mat33],
+):
+    i = wp.tid()
+    r = wp.normalize(q[i])
+    x = v[i]
+    out_v[i] = wp.quat_rotate(r, x) + wp.quat_rotate_inv(r, x)
+    out_q[i] = r * wp.quat_inverse(q[i]) + wp.quat_from_axis_angle(wp.normalize(x), 0.5) * 2.0
+    out_m[i] = wp.quat_to_matrix(r)
+
+
+@wp.kernel
+def eig3_kernel(m: wp.array[wp.mat33], vectors: wp.array[wp.mat33], values: wp.array[wp.vec3]):
+    i = wp.tid()
+    q, d = wp.eig3(m[i])
+    vectors[i] = q
+    values[i] = d
+
+
+@wp.kernel
+def spatial_kernel(s: wp.array[wp.spatial_vector], out: wp.array[wp.spatial_vector], top: wp.array[wp.vec3]):
+    i = wp.tid()
+    t = wp.spatial_top(s[i])
+    b = wp.spatial_bottom(s[i])
+    out[i] = wp.spatial_vector(b, t) * 2.0 + s[i]
+    top[i] = t
+
+
+@wp.kernel
+def element_access_kernel(
+    rows: wp.array2d[float],
+    points: wp.array2d[wp.vec3],
+    pairs: wp.array[wp.vec2i],
+    totals: wp.array[wp.vec3],
+    bits: wp.array[int],
+    row_sums: wp.array[float],
+):
+    i, j = wp.tid()
+    points[i, j][1] = float(i * 10 + j)
+    wp.atomic_add(totals, i, points[i, j])
+    wp.atomic_or(bits, i, 1 << j)
+    if j == 0:
+        pairs[i] = wp.vec2i(i, -i)
+        row = rows[i]
+        s = float(0.0)
+        for k in range(row.shape[0]):
+            s += row[k]
+        row_sums[i] = s
+
+
+@wp.kernel
+def struct_kernel(sphere: Sphere, points: wp.array[wp.vec3], out: wp.array[float]):
+    i = wp.tid()
+    scaled = Sphere()
+    scaled.center = sphere.center * 2.0
+    scaled.radius = sphere.radius + sphere.offsets[i % sphere.offsets.shape[0]]
+    out[i] = sphere_distance(sphere, points[i]) + sphere_distance(scaled, points[i])
+
+
+@wp.kernel
+def printf_kernel(out: wp.array[int]):
+    i = wp.tid()
+    if i < 0:
+        wp.printf("unexpected index %d\n", i)
+    out[i] = i
+
+
+# Metal cannot run the next three kernels, which share their module with the kernels above.
+@wp.kernel
+def transform_kernel(x: wp.array[wp.transform]):
+    i = wp.tid()
+    x[i] = wp.transform_identity()
+
+
+@wp.kernel
+def float64_kernel(x: wp.array[wp.float64]):
+    i = wp.tid()
+    x[i] = x[i] * wp.float64(2.0)
+
+
+@wp.kernel
+def int64_atomic_kernel(x: wp.array[wp.int64], total: wp.array[wp.int64]):
+    i = wp.tid()
+    wp.atomic_add(total, 0, x[i])
+
+
 @wp.kernel
 def double_in_place_kernel(x: wp.array[float]):
     i = wp.tid()
@@ -208,26 +351,6 @@ def many_arrays_kernel(
     s += a70[i] + a71[i] + a72[i] + a73[i] + a74[i] + a75[i] + a76[i] + a77[i] + a78[i] + a79[i]
     out[i] = s
 # fmt: on
-
-
-# Kernels that Metal cannot run are kept in modules of their own, because a kernel that fails
-# to build fails its whole module.
-@wp.kernel(module="unique")
-def float64_kernel(x: wp.array[wp.float64]):
-    i = wp.tid()
-    x[i] = x[i] * wp.float64(2.0)
-
-
-@wp.kernel(module="unique")
-def vec3_kernel(x: wp.array[wp.vec3]):
-    i = wp.tid()
-    x[i] = x[i] * 2.0
-
-
-@wp.kernel(module="unique")
-def int64_atomic_kernel(x: wp.array[wp.int64], total: wp.array[wp.int64]):
-    i = wp.tid()
-    wp.atomic_add(total, 0, x[i])
 
 
 @unittest.skipIf(get_metal_device() is None, "Requires a Metal device")
@@ -467,6 +590,142 @@ class TestMetal(unittest.TestCase):
         cpu, metal = run_on_cpu_and_metal(run)
         np.testing.assert_allclose(metal, cpu, rtol=1e-6)
 
+    def test_vectors(self):
+        rng = np.random.default_rng(42)
+        a = rng.standard_normal((N, 3)).astype(np.float32)
+        b = rng.standard_normal((N, 3)).astype(np.float32)
+
+        def run(device):
+            out = wp.zeros(N, dtype=wp.vec3, device=device)
+            scalars = wp.zeros(N, dtype=float, device=device)
+            inputs = [wp.array(a, dtype=wp.vec3, device=device), wp.array(b, dtype=wp.vec3, device=device)]
+            inputs += [1.5, wp.vec3(0.1, 0.2, 0.3)]
+            wp.launch(vector_math_kernel, dim=N, inputs=inputs, outputs=[out, scalars], device=device)
+            return out.numpy(), scalars.numpy()
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        np.testing.assert_allclose(metal[0], cpu[0], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(metal[1], cpu[1], rtol=1e-5, atol=1e-5)
+
+    def test_matrices(self):
+        rng = np.random.default_rng(42)
+        m = rng.standard_normal((N, 3, 3)).astype(np.float32)
+        v = rng.standard_normal((N, 3)).astype(np.float32)
+
+        def run(device):
+            outputs = [
+                wp.zeros(N, dtype=wp.mat33, device=device),
+                wp.zeros(N, dtype=wp.vec3, device=device),
+                wp.zeros(N, dtype=float, device=device),
+            ]
+            inputs = [wp.array(m, dtype=wp.mat33, device=device), wp.array(v, dtype=wp.vec3, device=device)]
+            wp.launch(matrix_math_kernel, dim=N, inputs=inputs, outputs=outputs, device=device)
+            return [output.numpy() for output in outputs]
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        for cpu_output, metal_output in zip(cpu, metal, strict=True):
+            np.testing.assert_allclose(metal_output, cpu_output, rtol=1e-4, atol=1e-4)
+
+    def test_quaternions(self):
+        rng = np.random.default_rng(42)
+        q = rng.standard_normal((N, 4)).astype(np.float32)
+        v = rng.standard_normal((N, 3)).astype(np.float32)
+
+        def run(device):
+            outputs = [
+                wp.zeros(N, dtype=wp.vec3, device=device),
+                wp.zeros(N, dtype=wp.quat, device=device),
+                wp.zeros(N, dtype=wp.mat33, device=device),
+            ]
+            inputs = [wp.array(q, dtype=wp.quat, device=device), wp.array(v, dtype=wp.vec3, device=device)]
+            wp.launch(quaternion_kernel, dim=N, inputs=inputs, outputs=outputs, device=device)
+            return [output.numpy() for output in outputs]
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        for cpu_output, metal_output in zip(cpu, metal, strict=True):
+            np.testing.assert_allclose(metal_output, cpu_output, rtol=1e-5, atol=1e-5)
+
+    def test_eig3(self):
+        rng = np.random.default_rng(42)
+        m = rng.standard_normal((N, 3, 3)).astype(np.float32)
+        symmetric = m + m.transpose(0, 2, 1)
+
+        def run(device):
+            vectors = wp.zeros(N, dtype=wp.mat33, device=device)
+            values = wp.zeros(N, dtype=wp.vec3, device=device)
+            inputs = [wp.array(symmetric, dtype=wp.mat33, device=device)]
+            wp.launch(eig3_kernel, dim=N, inputs=inputs, outputs=[vectors, values], device=device)
+            return vectors.numpy(), values.numpy()
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        np.testing.assert_allclose(metal[0], cpu[0], rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(metal[1], cpu[1], rtol=1e-4, atol=1e-4)
+
+    def test_spatial_vectors(self):
+        rng = np.random.default_rng(42)
+        s = rng.integers(-8, 9, (N, 6)).astype(np.float32)
+
+        def run(device):
+            out = wp.zeros(N, dtype=wp.spatial_vector, device=device)
+            top = wp.zeros(N, dtype=wp.vec3, device=device)
+            inputs = [wp.array(s, dtype=wp.spatial_vector, device=device)]
+            wp.launch(spatial_kernel, dim=N, inputs=inputs, outputs=[out, top], device=device)
+            return out.numpy(), top.numpy()
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        np.testing.assert_array_equal(metal[0], cpu[0])
+        np.testing.assert_array_equal(metal[1], s[:, :3])
+
+    def test_element_access(self):
+        """Kernels write components of array elements, accumulate vectors, and read through views."""
+        rng = np.random.default_rng(42)
+        shape = (16, 5)
+        rows = rng.integers(-8, 9, shape).astype(np.float32)
+        points = rng.integers(-8, 9, (*shape, 3)).astype(np.float32)
+
+        def run(device):
+            points_array = wp.array(points, dtype=wp.vec3, device=device)
+            outputs = [
+                wp.zeros(shape[0], dtype=wp.vec2i, device=device),
+                wp.zeros(shape[0], dtype=wp.vec3, device=device),
+                wp.zeros(shape[0], dtype=int, device=device),
+                wp.zeros(shape[0], dtype=float, device=device),
+            ]
+            inputs = [wp.array(rows, dtype=float, device=device), points_array]
+            wp.launch(element_access_kernel, dim=shape, inputs=inputs, outputs=outputs, device=device)
+            return [points_array.numpy()] + [output.numpy() for output in outputs]
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        for cpu_output, metal_output in zip(cpu, metal, strict=True):
+            np.testing.assert_array_equal(metal_output, cpu_output)
+        np.testing.assert_array_equal(metal[3], np.full(shape[0], 2 ** shape[1] - 1))
+        np.testing.assert_array_equal(metal[4], rows.sum(axis=1))
+
+    def test_structs(self):
+        """A struct argument reaches the kernel with its array field, and kernels build structs."""
+        rng = np.random.default_rng(42)
+        points = rng.standard_normal((N, 3)).astype(np.float32)
+        offsets = rng.random(7).astype(np.float32)
+
+        def run(device):
+            sphere = Sphere()
+            sphere.center = wp.vec3(0.5, -0.25, 1.0)
+            sphere.radius = 0.75
+            sphere.offsets = wp.array(offsets, dtype=float, device=device)
+            out = wp.zeros(N, dtype=float, device=device)
+            inputs = [sphere, wp.array(points, dtype=wp.vec3, device=device)]
+            wp.launch(struct_kernel, dim=N, inputs=inputs, outputs=[out], device=device)
+            return out.numpy()
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        np.testing.assert_allclose(metal, cpu, rtol=1e-5, atol=1e-5)
+
+    def test_printf_is_dropped(self):
+        """wp.printf() compiles to nothing on Metal, so a kernel that contains it still runs."""
+        out = wp.zeros(8, dtype=int, device="metal")
+        wp.launch(printf_kernel, dim=8, outputs=[out], device="metal")
+        np.testing.assert_array_equal(out.numpy(), np.arange(8))
+
     def test_array_views(self):
         """Kernels write through views that start inside an allocation or step through it."""
         data = np.arange(40, dtype=np.float32)
@@ -500,21 +759,21 @@ class TestMetal(unittest.TestCase):
 
     def test_unsupported_float64(self):
         x = wp.zeros(4, dtype=wp.float64, device="metal")
-        with self.assertRaisesRegex(Exception, "float64 .*no double-precision type"):
+        with self.assertRaisesRegex(RuntimeError, "float64 .*no double-precision type"):
             wp.launch(float64_kernel, dim=4, inputs=[x], device="metal")
 
-    def test_unsupported_vector_type(self):
-        x = wp.zeros(4, dtype=wp.vec3, device="metal")
-        with self.assertRaisesRegex(Exception, "vec_t .*vector types are not implemented"):
-            wp.launch(vec3_kernel, dim=4, inputs=[x], device="metal")
+    def test_unsupported_kernel_in_shared_module(self):
+        """A kernel that Metal cannot run fails alone: the other kernels of its module still launch."""
+        x = wp.zeros(4, dtype=wp.transform, device="metal")
+        with self.assertRaisesRegex(RuntimeError, "transform_kernel.* cannot run on the Metal device .*transform_t"):
+            wp.launch(transform_kernel, dim=4, inputs=[x], device="metal")
 
     def test_unsupported_atomic_type(self):
-        """Metal has no 64-bit atomics, which the Metal compiler reports through a static assertion."""
+        """Metal has no 64-bit atomics. The Metal compiler rejects the kernel, which is then left out alone."""
         x = wp.zeros(4, dtype=wp.int64, device="metal")
         total = wp.zeros(1, dtype=wp.int64, device="metal")
-        with suppress_native_error_output():
-            with self.assertRaisesRegex(RuntimeError, "supports only int32, uint32, and float32 arrays"):
-                wp.launch(int64_atomic_kernel, dim=4, inputs=[x], outputs=[total], device="metal")
+        with self.assertRaisesRegex(RuntimeError, "does not compile for Metal.*supports only int32, uint32, and"):
+            wp.launch(int64_atomic_kernel, dim=4, inputs=[x], outputs=[total], device="metal")
 
     def test_unsupported_backward(self):
         x = wp.zeros(4, dtype=float, device="metal", requires_grad=True)

@@ -3884,35 +3884,125 @@ class ModuleBuilder:
                 )
         return source
 
-    def _check_metal_support(self):
-        """Raise for module contents that the Metal backend cannot generate code for."""
-        reasons = []
-        reasons += [f"struct '{struct.key}'" for struct in self.structs]
-        reasons += [f"native snippet '{func.key}'" for func in self.functions if func.native_snippet is not None]
-        reasons += [f"wp.grad() in function '{func.key}'" for func in self.functions if func.adj.uses_grad_call]
-        reasons += [
-            f"reference parameter '{arg.label}' of function '{func.key}'"
-            for func in self.functions
-            for arg in func.adj.args
-            if warp._src.types.is_reference(arg.type)
-        ]
-        reasons += [
-            f"deterministic mode in kernel '{kernel.key}'"
-            for kernel in self.kernels
-            if kernel.adj.det_meta is not None and kernel.adj.det_meta.needs_deterministic
-        ]
-        if reasons:
-            raise WarpCodegenError(
-                f"Module '{self.module.name}' cannot be compiled for the Metal device, "
-                f"which does not support: {', '.join(reasons)}"
-            )
+    def _codegen_metal(self) -> str:
+        """Generate the structs, functions, and kernels of a Metal module.
+
+        Metal supports a subset of Warp, so a module can hold kernels that Metal cannot run.
+        Those kernels are left out, and the first line of the source records why, which a
+        launch of the kernel reports. The kernels that can run are not affected.
+
+        A kernel is left out if it uses a name that the Metal runtime header lacks, or if the
+        Metal compiler rejects it, for example because the header has no overload for the types
+        it passes. The source is compiled here to find the latter.
+        """
+        codegen = warp._src.codegen
+
+        def static_reason(unit_source):
+            if names := codegen.metal_unsupported_names(unit_source):
+                return f"uses {names}"
+            if "[&]" in unit_source:
+                # code generation emits lambdas for these updates, which Metal does not have
+                return "updates part of an array element in place"
+            return None
+
+        structs = ""
+        visited_structs = set()
+        for struct in self.structs:
+            if struct.hash not in visited_structs:
+                structs += codegen.codegen_struct(struct, device="metal")
+                visited_structs.add(struct.hash)
+
+        # Each unit is [name in generated code, key, source, reason it cannot be built or None].
+        functions = []
+        for func in self.functions:
+            func_source = ""
+            if func.native_snippet is not None:
+                reason = "is a native snippet"
+            elif func.adj.uses_grad_call:
+                reason = "uses wp.grad()"
+            elif any(warp._src.types.is_reference(arg.type) for arg in func.adj.args):
+                reason = "has reference parameters"
+            else:
+                func_source = codegen.codegen_func(
+                    func.adj,
+                    c_func_name=func.native_func,
+                    device="metal",
+                    options=self.options,
+                    forward_only=True,
+                    inline_hint=func.inline_hint,
+                )
+                reason = static_reason(func_source)
+            functions.append([func.native_func, func.key, func_source, reason])
+
+        kernels = []
+        for kernel in self.kernels:
+            kernel_source = ""
+            if kernel.adj.det_meta is not None and kernel.adj.det_meta.needs_deterministic:
+                reason = "uses deterministic mode"
+            else:
+                kernel_source = codegen.codegen_kernel(kernel, device="metal", options=self.options)
+                reason = static_reason(kernel_source)
+            kernels.append([kernel.get_mangled_name(), kernel.key, kernel_source, reason])
+
+        prefix = codegen.metal_module_header() + codegen.codegen_cast_macros + structs
+
+        while True:
+            # A unit that calls a function left out is left out too. Callees come before callers.
+            skipped_functions = {}
+            unsupported_kernels = {}
+            built = []
+            for unit in functions + kernels:
+                name, key, unit_source, reason = unit
+                if reason is None:
+                    reason = next(
+                        (why for callee, why in skipped_functions.items() if f"{callee}(" in unit_source), None
+                    )
+                if reason is None:
+                    built.append(unit)
+                elif unit in kernels:
+                    unsupported_kernels[name] = f"Kernel '{key}' cannot run on the Metal device because it {reason}"
+                else:
+                    skipped_functions[name] = f"calls '{key}', which {reason}"
+
+            # The record travels with the source rather than the module metadata, because which
+            # kernels are supported depends on the runtime header that the source was built with.
+            record = _METAL_UNSUPPORTED_PREFIX + json.dumps(unsupported_kernels) + "\n"
+            source = record + prefix + "".join(unit[2] for unit in built)
+
+            diagnostics = _metal_compile_diagnostics(source, self.options["fast_math"])
+            if diagnostics is None:
+                return source
+
+            # Leave out the units that the errors, or the notes that follow them, point into.
+            line = (record + prefix).count("\n") + 1
+            spans = []
+            for unit in built:
+                line_count = unit[2].count("\n")
+                spans.append((line, line + line_count - 1, unit))
+                line += line_count
+
+            rejected = False
+            message = ""
+            for diagnostic in diagnostics.splitlines():
+                match = re.match(r"program_source:(\d+):\d+: (error|note): (.*)", diagnostic)
+                if match is None:
+                    continue
+                if match[2] == "error":
+                    message = match[3]
+                for first, last, unit in spans:
+                    if first <= int(match[1]) <= last and unit[3] is None:
+                        unit[3] = f"does not compile for Metal: {message}"
+                        rejected = True
+
+            if not rejected:
+                raise RuntimeError(f"Failed to compile Metal module '{self.module.name}':\n{diagnostics}")
 
     def codegen(self, device):
         source = ""
         constant_params_ctype = None
 
         if device == "metal":
-            self._check_metal_support()
+            return self._codegen_metal()
 
         if device != "cpu":
             for kernel in self.kernels:
@@ -4034,22 +4124,14 @@ class ModuleBuilder:
 
         # Generate adjoints: custom grads first, then other functions
         # This ensures custom grads are defined before any auto-adjoints that call them
-        # Metal modules are forward-only.
-        if device != "metal":
-            source += self._codegen_functions(custom_grad_functions + other_functions, device, reverse_only=True)
+        source += self._codegen_functions(custom_grad_functions + other_functions, device, reverse_only=True)
 
         # Pass 3: Forward functions that use wp.grad()
         # These must come after pass 2 because they call adjoint functions
         source += self._codegen_functions(grad_functions, device, forward_only=True)
 
-        if device == "metal":
-            warp._src.codegen.metal_check_support(source, f"module '{self.module.name}'")
-
         for kernel in self.kernels:
-            kernel_source = warp._src.codegen.codegen_kernel(kernel, device=device, options=self.options)
-            if device == "metal":
-                warp._src.codegen.metal_check_support(kernel_source, f"kernel '{kernel.key}'")
-            source += kernel_source
+            source += warp._src.codegen.codegen_kernel(kernel, device=device, options=self.options)
             source += warp._src.codegen.codegen_module(kernel, device=device, options=self.options)
 
         # Detect whether this module uses bfloat16; if not, define WP_NO_BFLOAT16
@@ -4067,9 +4149,6 @@ class ModuleBuilder:
         if device == "cpu":
             extra_preamble = self.options.get("extra_cpu_preamble", "")
             module_header = warp._src.codegen.cpu_module_header.format(block_dim=self.options["block_dim"])
-        elif device == "metal":
-            extra_preamble = ""
-            module_header = warp._src.codegen.metal_module_header()
         else:
             extra_preamble = self.options.get("extra_cuda_preamble", "")
             module_header = warp._src.codegen.cuda_module_header.format(block_dim=self.options["block_dim"])
@@ -4077,6 +4156,32 @@ class ModuleBuilder:
         source = type_defines + module_header + extra_preamble + warp._src.codegen.codegen_cast_macros + source
 
         return source
+
+
+# Starts the first line of a generated Metal source, which lists the kernels left out of it.
+_METAL_UNSUPPORTED_PREFIX = "// kernels that Metal cannot run: "
+
+
+def _metal_compile_diagnostics(source: str, fast_math: bool) -> str | None:
+    """Compile Metal source and return the compiler's diagnostics, or ``None`` if it compiles."""
+    core = runtime.core
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "module.metal")
+        with open(path, "w", encoding="utf-8") as source_file:
+            source_file.write(source)
+
+        # A kernel that is rejected here is reported when it is launched, not now.
+        error_output_enabled = core.wp_is_error_output_enabled()
+        core.wp_set_error_output_enabled(False)
+        try:
+            module = core.wp_metal_load_module(path.encode("utf-8"), int(fast_math))
+        finally:
+            core.wp_set_error_output_enabled(error_output_enabled)
+
+    if module:
+        core.wp_metal_unload_module(module)
+        return None
+    return runtime.get_error_string()
 
 
 # ModuleExec holds the compiled executable code for a specific device.
@@ -4289,6 +4394,9 @@ class ModuleExec:
             )
 
         elif self.device.is_metal:
+            if reason := self.meta.get("metal_unsupported", {}).get(name):
+                raise RuntimeError(reason)
+
             # Metal kernels have no backward entry point.
             forward_name = warp._src.codegen.metal_kernel_forward_name(kernel, name=name)
             forward = runtime.core.wp_metal_get_kernel(self.handle, forward_name.encode("utf-8"))
@@ -5461,6 +5569,10 @@ class Module:
                 self.execs[(None, active_block_dim)] = module_exec
 
             elif device.is_metal:
+                with open(binary_path, encoding="utf-8") as source_file:
+                    record = source_file.readline()
+                meta["metal_unsupported"] = json.loads(record.removeprefix(_METAL_UNSUPPORTED_PREFIX))
+
                 metal_module = runtime.core.wp_metal_load_module(binary_path.encode("utf-8"), int(options["fast_math"]))
                 if not metal_module:
                     module_load_timer.extra_msg = " (error)"
@@ -11594,10 +11706,16 @@ def _launch_metal(kernel, hooks, params, bounds, device):
     pointer_offsets = getattr(args_type, "_wp_pointer_offsets", None)
     if pointer_offsets is None:
         offsets = []
-        for name, ctype in args_type._fields_:
-            if ctype is array_t:
-                offset = getattr(args_type, name).offset
-                offsets += [offset + array_t.data.offset, offset + array_t.grad.offset]
+
+        def find_pointers(struct_type, base):
+            for name, ctype in struct_type._fields_:
+                offset = base + getattr(struct_type, name).offset
+                if ctype is array_t:
+                    offsets.extend((offset + array_t.data.offset, offset + array_t.grad.offset))
+                elif issubclass(ctype, ctypes.Structure):
+                    find_pointers(ctype, offset)
+
+        find_pointers(args_type, 0)
         pointer_offsets = (ctypes.c_int * len(offsets))(*offsets)
         args_type._wp_pointer_offsets = pointer_offsets
 

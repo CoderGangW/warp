@@ -7831,6 +7831,19 @@ static CUDA_CALLABLE void adj_atomic_add({name}* p, {name} t)
 
 """
 
+metal_struct_template = """
+struct {name}
+{{
+{struct_body}
+    {defaulted_constructor_def}
+    inline {name}({forward_args})
+    {forward_initializers}
+    {{
+    }}
+}};
+
+"""
+
 tile_struct_member_ops_template = """
 
     CUDA_CALLABLE {name}& operator -= (const {name}& rhs)
@@ -8047,9 +8060,7 @@ kernel void {name}_metal_kernel_forward(
 _METAL_UNSUPPORTED_HINTS = {
     "float64": "Metal has no double-precision type, use wp.float32",
     "float16": "half-precision support is not implemented",
-    "vec_t": "vector types are not implemented",
-    "mat_t": "matrix types are not implemented",
-    "quat_t": "quaternion types are not implemented",
+    "transform_t": "transform types are not implemented",
 }
 
 
@@ -8059,25 +8070,74 @@ def _metal_supported_names() -> frozenset[str]:
     return frozenset(re.findall(r"\w+", re.sub(r"//.*", "", metal_module_header())))
 
 
-def metal_check_support(source: str, owner: str) -> None:
-    """Raise if generated code uses a ``wp::`` name that the Metal runtime header does not provide.
+def metal_unsupported_names(source: str) -> str:
+    """Return the ``wp::`` names in generated code that the Metal runtime header does not provide.
 
-    This reports an unsupported type or builtin by name, where the Metal compiler would only
-    report an unknown identifier in generated code.
+    This names an unsupported type or builtin, where the Metal compiler would only report an
+    unknown identifier in generated code. The result is empty if the header provides them all.
     """
     unsupported = sorted(set(re.findall(r"\bwp::(\w+)", source)) - _metal_supported_names())
-    if unsupported:
-        names = ", ".join(
-            f"{name} ({_METAL_UNSUPPORTED_HINTS[name]})" if name in _METAL_UNSUPPORTED_HINTS else name
-            for name in unsupported
-        )
-        raise WarpCodegenError(f"The Metal device does not support these types or builtins used by {owner}: {names}")
+    return ", ".join(
+        f"{name} ({_METAL_UNSUPPORTED_HINTS[name]})" if name in _METAL_UNSUPPORTED_HINTS else name
+        for name in unsupported
+    )
 
 
 def metal_kernel_forward_name(kernel, name=None):
     if name is None:
         name = kernel.get_mangled_name()
     return f"{name}_metal_kernel_forward"
+
+
+def metal_reference_address_spaces(adj) -> dict[str, str]:
+    """Return the Metal address space of each reference variable in a forward body.
+
+    Metal needs an address space on every pointer. A reference is in device memory if it points
+    into an array, and in the memory of the calling thread otherwise. Where it points follows
+    from the first variable of the expression assigned to it: an array, another reference whose
+    address space it then shares, or a local value.
+    """
+    variables = {var.emit(): var for var in (*adj.args, *adj.variables)}
+    spaces = {}
+    for line in adj.blocks[0].body_forward:
+        match = re.match(r"\s*(var_\w+) = (.+);$", line)
+        if match is None or match[1] in spaces:
+            continue
+        target = variables.get(match[1])
+        if target is None or not is_reference(target.type):
+            continue
+
+        expression = match[2]
+        source = re.search(r"\bvar_\w+", expression)
+        source_var = variables.get(source[0]) if source else None
+        if source_var is not None and is_reference(source_var.type):
+            spaces[match[1]] = spaces.get(source[0], "thread")
+        elif source_var is not None and is_array(source_var.type):
+            # a field of the array descriptor, such as its shape, is a local value
+            is_descriptor_field = re.match(r"&\(\(?var_\w+\)?\.", expression)
+            spaces[match[1]] = "thread" if is_descriptor_field else "device"
+        else:
+            spaces[match[1]] = "thread"
+    return spaces
+
+
+_METAL_ELEMENT_ACCESSOR = re.compile(
+    r"(wp::(?:index|component_ref|element_ref|row_ref)\((?:[^()]|\([^()]*\))*\))"
+    r"\.(component_ref|element_ref|row_ref)\(([^()]*)\)"
+)
+
+
+def metal_element_accessors(line: str) -> str:
+    """Rewrite member accessors on array element references as function calls.
+
+    Metal cannot call a method on a value in device memory, so ``wp::index(a, i).component_ref(j)``
+    becomes ``wp::component_ref(wp::index(a, i), j)``.
+    """
+    while True:
+        rewritten = _METAL_ELEMENT_ACCESSOR.sub(r"wp::\2(\1, \3)", line)
+        if rewritten == line:
+            return line
+        line = rewritten
 
 
 def metal_structured_loops(lines: list[str]) -> list[str]:
@@ -8526,6 +8586,22 @@ def codegen_struct(struct, device="cpu", indent_size=4, include_tile_helpers=Fal
         # for empty structs, emit the dummy attribute to avoid any compiler-specific alignment issues
         body.append("char _dummy_;\n")
 
+    if device == "metal":
+        # Metal needs an address space on references, so the constructor takes its arguments by value.
+        arguments = [
+            f"{var.ctype()} {label}" + (" = {}" if i else "") for i, (label, var) in enumerate(struct.vars.items())
+        ]
+        initializers = [
+            f"{indent_block}{',' if i else ':'} {label}{{{label}}}\n" for i, label in enumerate(struct.vars)
+        ]
+        return metal_struct_template.format(
+            name=name,
+            struct_body="".join(indent_block + line for line in body),
+            defaulted_constructor_def=f"{name}() = default;" if arguments else "",
+            forward_args=indent(arguments),
+            forward_initializers="".join(initializers),
+        )
+
     forward_args = []
     reverse_args = []
     forward_initializers = []
@@ -8664,6 +8740,8 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
     lines += ["//---------\n"]
     lines += ["// primal vars\n"]
 
+    address_spaces = metal_reference_address_spaces(adj) if device == "metal" else {}
+
     for var in adj.variables:
         if is_tile(var.type):
             lines += [f"{var.ctype()} {var.emit()} = {var.type.cinit(requires_grad=False)};\n"]
@@ -8671,12 +8749,13 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
             lines += [f"{var.ctype()} {var.emit()} = {var.type.cinit()};\n"]
         elif isinstance(var.type, fixedarray):
             lines += [f"{var.ctype()} {var.emit()}{{wp::no_init_t{{}}}};\n"]
+        elif device == "metal" and var.type is builtins.str:
+            # Strings only feed wp.printf(), which Metal kernels drop.
+            continue
         elif var.constant is None:
-            # Metal needs an address space on every pointer: array elements are in device memory,
-            # and other references point at locals of the calling thread.
             address_space = ""
             if device == "metal" and is_reference(var.type):
-                address_space = "device " if var.element_source is not None else "thread "
+                address_space = address_spaces.get(var.emit(), "thread") + " "
             lines += [f"{address_space}{var.ctype()} {var.emit()};\n"]
         else:
             lines += [f"const {var.ctype()} {var.emit()} = {constant_str(var.constant)};\n"]
@@ -8690,7 +8769,7 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
 
     body_forward = adj.blocks[0].body_forward
     if device == "metal":
-        body_forward = metal_structured_loops(body_forward)
+        body_forward = [metal_element_accessors(line) for line in metal_structured_loops(body_forward)]
 
     for f in body_forward:
         if grid_stride and func_type == "kernel" and device == "cuda" and f.lstrip().startswith("return;"):
