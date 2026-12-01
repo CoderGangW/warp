@@ -9,10 +9,11 @@ simulation stacks built on Warp, such as MuJoCo Warp and mjlab, cannot use the G
 machines many developers work on.
 
 The Metal backend adds a `"metal"` device that compiles kernels to Metal Shading Language (MSL)
-and runs them on the Apple GPU. It is built in stages. This document covers the first two: the
-first runs kernels over scalars end to end, and the second adds vectors, matrices, quaternions,
-and structs, which is most of what MuJoCo Warp's kernels use. It also records the analysis of
-Warp's code generator that the later stages build on.
+and runs them on the Apple GPU. It is built in stages. This document covers the first three:
+the first runs kernels over scalars end to end, the second adds vectors, matrices, quaternions,
+and structs, which is most of what MuJoCo Warp's kernels use, and the third adds tiles and
+native snippets, which lets a whole MuJoCo Warp simulation step run on the device. It also
+records the analysis of Warp's code generator that the later stages build on.
 
 ## Requirements
 
@@ -20,15 +21,16 @@ Warp's code generator that the later stages build on.
 | --- | --- | --- | --- |
 | R1  | `wp.get_device("metal")` returns a device on Apple Silicon | Must | macOS 13 or newer |
 | R2  | Arrays can be created, filled, copied, and read back on the device | Must | |
-| R3  | Forward kernels run on the GPU | Must | Scalars, vectors, matrices, quaternions, structs, `@wp.func` |
+| R3  | Forward kernels run on the GPU | Must | Scalars, vectors, matrices, quaternions, structs, tiles, `@wp.func` |
 | R4  | Results match the CPU device | Must | Exact for integers, within rounding for floats |
 | R5  | Features the backend lacks fail with an error that names them | Must | See [Unsupported features](#unsupported-features) |
 | R6  | A kernel that Metal cannot run does not stop the other kernels of its module | Must | See [Partial modules](#partial-modules) |
 | R7  | CPU and CUDA behavior is unchanged | Must | The device is opt-in |
 | R8  | Builds without Metal still load | Must | Native stubs on other platforms |
+| R9  | `mjw.step()` of MuJoCo Warp runs on the device and follows the CPU trajectory | Must | Humanoid and Unitree G1 models |
 
-**Non-goals** so far: reverse-mode differentiation, tiles, acceleration structures, graph
-capture, asynchronous launches, and performance tuning.
+**Non-goals** so far: reverse-mode differentiation, acceleration structures, graph capture,
+asynchronous launches, and performance tuning.
 
 ## Design
 
@@ -56,7 +58,10 @@ The Metal backend adds a `"metal"` case at each point where steps 2 to 4 branch 
 | Local declarations | `codegen_func_forward()` | `T*` for references | `device T*` or `thread T*`, see [References](#references) |
 | Loops | `codegen_func_forward()` | `goto` between labels | `metal_structured_loops()` rewrites them |
 | Element accessors | `codegen_func_forward()` | Methods such as `.component_ref()` | `metal_element_accessors()` turns them into functions |
+| Tile operations that take a function | `codegen_func_forward()` | Calls that wrap the function in a lambda | `metal_tile_function_calls()` writes them as loops, see [Tiles](#tiles) |
 | Function wrapper | `codegen_func()` | CPU or CUDA template | CPU template, `thread` on output references, forward only |
+| Native snippets | `codegen_snippet()` | The snippet as written | `metal_native_snippet()` replaces type spellings, see [Native snippets](#native-snippets) |
+| Block size of tiled launches | `_resolve_launch_block_dim()` | Requested size (CUDA), 1 by default (CPU) | Always 1 |
 | Structs | `codegen_struct()` | Fields, constructor, adjoint and tile helpers | Fields and a constructor that takes values |
 | Kernel entry point | `codegen_kernel()` | Arguments struct (CPU) or parameters (CUDA) | Arguments struct and `metal_kernel_template_forward` |
 | Runtime library | Module header | `#include "builtin.h"` | Text of `warp/native/metal_builtin.h` |
@@ -118,7 +123,8 @@ compiling test programs.
 | No `goto` or labels | Dynamic loops are rewritten as `for (;;)` with `break` and `continue` |
 | Pointers and references need an address space before MSL 4.1 | The header and the generated code spell out `thread` and `device` |
 | Methods cannot be called on values in device memory | Element accessors become functions that take a `device` reference |
-| No lambdas | In-place updates of part of an array element are rejected |
+| No lambdas | In-place updates of part of an array element are rejected, and tile maps and reductions are written as loops |
+| No `long long` spelling of the 64-bit integers | Native snippets have it replaced by `long` |
 | Built-in vector types are padded, a `float3` takes 16 bytes | `vec_t` stores its components in an array |
 | Program-scope variables must be constants | The header uses an enumerator for `ARRAY_MAX_DIMS` |
 | No include path at run time | The runtime header is prepended to each module |
@@ -148,6 +154,104 @@ porting the native headers wholesale, see [Alternatives Considered](#alternative
 
 Structs get a reduced template on Metal: the fields and a constructor. The helpers that the CPU
 and CUDA templates add serve reverse mode and tiles.
+
+### Tiles
+
+On CUDA the threads of a block cooperate on a tile that lives in shared memory. On the CPU a
+block has one thread by default, and each tile operation is a loop over the elements. Metal
+follows the CPU: `wp.launch_tiled()` always runs one GPU thread per block, whatever
+`block_dim` asks for, so a tile is an array local to that thread and no barriers are needed.
+The tile functions of `metal_builtin.h` are therefore plain loops, written for one thread, not
+ports of the cooperative native headers.
+
+A tile type carries a layout that maps the row-major index of an element to its place in the
+tile's storage. Dense tiles map an index to itself. The views that `wp.tile_transpose()`,
+`wp.tile_broadcast()`, and `wp.tile_reshape()` return point at the storage of the tile they
+were made from and differ in the layout only, as they do natively.
+
+`wp.tile_map()` and `wp.tile_reduce()` take a function, which the native headers call through
+a lambda. `metal_tile_function_calls()` rewrites those statements as loops that call the
+function on `wp::tile_operand()` of each argument, which is the element of a tile or the value
+itself where a map broadcasts a scalar.
+
+The header covers the tile operations that MuJoCo Warp uses: loading and storing with
+`wp.tile_load()`, `wp.tile_load_indexed()`, and `wp.tile_store()`, construction, the views
+above, element access, maps and reductions, `wp.tile_matmul()`, `wp.tile_scan_inclusive()`, and
+the Cholesky factorization and solve in both fill modes. Tiles have one or two dimensions. A
+kernel that uses any other tile operation is left out of its module like any kernel that uses
+a builtin the header lacks.
+
+### Native snippets
+
+A `@wp.func_native` snippet is C++ that the author wrote for the CPU and CUDA compilers. Metal
+compiles it as written, after `long long` is replaced by `long`, with macros standing in for
+what portable snippets use: `CUDA_CALLABLE`, `WP_TILE_SYNC()`, and the 64-bit bit scans
+`__builtin_ctzll()` and `__builtin_clzll()`. A snippet that Metal still cannot compile is
+handled by the second step of [Partial modules](#partial-modules): the function and the
+kernels that call it are left out.
+
+### GPU compiler defects
+
+Metal compiles a kernel twice. The front end turns the source into an intermediate form when
+the library is created, and the GPU compiler turns that into machine code when a pipeline is
+created. The front end does little optimization: it neither unrolls loops nor inlines large
+functions. On the Apple M3 Max under macOS 27.3 the GPU compiler miscompiles both cases, and
+the wrong results are silent. That the front end is not at fault was checked by running its
+output for the failing kernels on the CPU, where it computes the right values.
+
+**Unrolled loop nests lose stores.** When the GPU compiler unrolls a loop nest in which a
+later iteration reads what an earlier one stored in a thread-local array, the values read
+inside the nest are right, but the array can hold stale elements afterwards. This kernel
+returns a zero in the last column of every row but the last for `N` from 6 to 9:
+
+```cpp
+kernel void probe(const device float* a [[buffer(0)]], device float* out [[buffer(1)]])
+{
+    float d[N * N];
+    for (int i = 0; i < N * N; ++i) d[i] = a[i];
+    for (int j = 0; j < N; ++j) {
+        float diagonal = d[j * N + j];
+        for (int k = 0; k < j; ++k) diagonal -= d[k * N + j] * d[k * N + j] * 0.01f;
+        d[j * N + j] = diagonal;
+        for (int i = j + 1; i < N; ++i) d[j * N + i] = d[j * N + i] * 0.5f;
+    }
+    for (int i = 0; i < N * N; ++i) out[i] = d[i];
+}
+```
+
+It is right for larger `N`, which the compiler does not unroll, when `N` is known only at run
+time, when the array is in device memory, and with `#pragma clang loop unroll(disable)` on the
+outer loop. The Cholesky factorization of a tile has this shape, and it lost a column of the
+factor at those sizes. The loops over tile elements in `metal_builtin.h` therefore carry that
+pragma, and so do all loops of generated code, through the `WP_NO_UNROLL` macro.
+
+Among the vector and matrix functions only the Jacobi sweeps of `wp.eig3()` read back what
+they stored, and they are marked too. The other loops write a result that they do not read
+back, so the pattern does not occur in them, and unrolling is what turns loops that short into
+straight-line code.
+
+**Out-of-line calls with large arguments.** A kernel that chains several products of 7x7
+matrices computes wrong values when the front end leaves the matrix functions out of line,
+whether they are the header's functions or user functions that wrap them. The matrices travel
+to those functions by value. The same kernel is right for 6x6 matrices and when the functions
+are inlined.
+
+The trigger was narrowed down but not found. A single call and short chains are right at
+every size. Functions with small arguments are right out of line, also when they return a
+large matrix and when their caller holds many large matrices. Vectors of 100 components and
+matrices that are only combined element by element pass by value intact. A large matrix
+argument is therefore necessary but not sufficient.
+
+The workaround removes the necessary condition. `#pragma clang attribute
+push(__attribute__((always_inline)), apply_to = function)` covers `metal_builtin.h`, and
+`ModuleBuilder._codegen_metal()` wraps in the same pragma each generated function that takes or
+returns a vector or matrix of more than 16 components, directly or inside a struct. The limit
+leaves a margin below the 49 components at which the defect appeared. `WP_NOINLINE` expands to
+nothing so that `@wp.func(inline=False)` cannot conflict with the pragma.
+
+Both workarounds avoid the conditions under which the defects were seen, not a known root
+cause, so `test_metal.py` keeps tests that fail without them. Neither changes the step time of
+the MuJoCo Warp models measurably.
 
 ### References
 
@@ -194,6 +298,21 @@ kernels exceed, and arrays inside structs could not be bound at all.
 generation of the CPU and CUDA backends. The rewrite is a Metal-only pass over the emitted
 statements, in the same place where CUDA grid-stride kernels already rewrite `return`.
 
+**Cooperative tiles in threadgroup memory.** This is the CUDA design, and Metal has the
+pieces: `threadgroup` memory and a barrier. It would need the cooperative tile headers ported,
+with a third address space on every tile reference, to speed up operations whose tiles are a
+few dozen elements wide in MuJoCo Warp. One thread per block reuses the semantics the CPU
+already defines.
+
+**Tiles in device memory.** Keeping tile storage in a scratch buffer would also avoid the
+first compiler defect, since it does not occur there. It needs a per-thread allocation that
+every tiled launch sizes and binds, where the loop pragma is one macro.
+
+**Inlining every generated function.** This removes out-of-line calls altogether and was the
+first form of the second workaround. The collision kernels of MuJoCo Warp call large functions
+from many places, and with all of them inlined the GPU compiler took up to fifteen minutes for
+a module.
+
 **Sharing the native headers with Metal.** `builtin.h` and the headers it includes were given
 to the Metal compiler to measure the gap. Under MSL 3.0 they produce about 8,000 errors, 5,000
 of them for missing address spaces and 470 for `double`. Under MSL 4.1 about 2,900 remain. The
@@ -212,14 +331,16 @@ module, and the error is raised when that kernel is launched.
 | Transform types | Code generation |
 | Reverse mode: `adjoint=True`, `wp.Tape.backward()` | `launch()` |
 | `wp.grad()` inside kernels | Code generation |
-| Tiles and `wp.launch_tiled()` | Code generation |
+| Tile operations outside `metal_builtin.h`, including `wp.tile_fft()`, `wp.tile_lu()`, the triangular solves, `wp.tile_sort()`, `wp.tile_view()`, and `wp.tile_assign()` | Code generation or Metal compiler |
+| Tiles with more than two dimensions | Metal compiler |
 | Indexed and Fabric arrays | Code generation |
 | Arrays created inside kernels | Code generation |
 | Array views that take a slice | Metal compiler |
 | In-place updates of part of an array element, such as `a[i][0] += x` | Code generation |
 | Builtins outside `metal_builtin.h`, including `wp.rand*`, noise, `wp.inverse()`, `wp.quat_slerp()`, `wp.cbrt()`, `wp.erf()`, `print()`, and `wp.atomic_cas()` | Code generation |
 | `wp.atomic_*` on elements other than `int32`, `uint32`, and `float32`, or their vectors and matrices for `atomic_add` | Metal compiler, through a `static_assert` |
-| `@wp.func_native` snippets and `wp.ref` parameters | Code generation |
+| `@wp.func_native` snippets that are not portable to Metal | Metal compiler |
+| `wp.ref` parameters | Code generation |
 | Deterministic mode | Code generation |
 | Graph capture | `wp.capture_begin()` |
 | Streams, events, and memory pools | Existing CUDA-only checks |
@@ -228,7 +349,9 @@ module, and the error is raised when that kernel is launched.
 | Launches of more than 2^32 - 1 threads | `launch()` |
 | DLPack export | `to_dlpack()` |
 
-`wp.printf()` is not an error: it compiles to nothing, so its output is lost on Metal.
+`wp.printf()` is not an error: it compiles to nothing, so its output is lost on Metal. Two
+options are accepted and ignored: `block_dim` of a tiled launch, because a block always has one
+thread, and `@wp.func(inline=False)`, see [GPU compiler defects](#gpu-compiler-defects).
 
 The device is not listed by `wp.get_devices()` and is never the default device, so existing
 programs and the test suite are unaffected until the backend covers more of Warp.
@@ -242,22 +365,38 @@ integer-valued floats so that they are exact in any order.
 
 The tests cover array transfers, every supported scalar type, vectors, matrices, quaternions,
 structs, branches, loops, reductions, atomics, multidimensional launches, user functions, array
-views, argument blocks larger than the inline limit, and one test per class of unsupported
-feature. The unsupported kernels share a module with the others, which checks that they are
-left out alone. The class is skipped where no Metal device exists.
+views, argument blocks larger than the inline limit, tiles, native snippets, and one test per
+class of unsupported feature. The unsupported kernels share a module with the others, which
+checks that they are left out alone. The class is skipped where no Metal device exists.
+
+Two tests guard the workarounds for the [GPU compiler defects](#gpu-compiler-defects): the
+Cholesky factorization and solve at tile sizes that the compiler unrolls, and a chain of 7x7
+matrix products, written once with operators and once with user functions. Each fails if its
+workaround is removed.
 
 The second stage was also checked against MuJoCo Warp by replaying every kernel launch of a CPU
 simulation step on the Metal device, with the inputs the CPU run produced, and comparing the
 outputs. Kernels that claim output slots through an atomic counter fill them in a different
 order on the GPU, so those outputs are compared after sorting.
 
+The third stage was checked the same way, and by running whole steps: `mjw.step()` on the
+Metal device and on the CPU from the same state, comparing the positions and velocities after
+each step. Simulation with contacts is chaotic, so the two trajectories agree to rounding at
+first and drift apart slowly.
+
 ## Later stages
 
-- **Tiles.** MuJoCo Warp's dense solver and its Cholesky factorization are tile kernels, along
-  with the bit-scan native snippets they use. They are what a full simulation step still needs.
+- **Launch overhead.** A simulation step is one to two hundred launches, and each one commits
+  a command buffer and waits for it. That fixed cost is most of the step time until the number
+  of worlds reaches the thousands. Batch launches into one command buffer and synchronize on
+  host access.
+- **Larger models.** Above 48 degrees of freedom MuJoCo Warp factors in blocks, which needs
+  `wp.tile_view()`, `wp.tile_assign()`, and the in-place triangular solves.
 - **Compiler errors per kernel.** Step 2 of [Partial modules](#partial-modules) compiles the
   module once for every round of rejected kernels.
-- **Launch overhead.** Batch launches into one command buffer and synchronize on host access.
+- **GPU compiler defects.** Report them to Apple, and drop the workarounds once the systems
+  that the backend supports no longer have them.
+- **More of the tile library.** The remaining tile operations, and tiles of more dimensions.
 - **Allocation.** Sub-allocate small arrays from a heap, since each buffer takes at least a page.
 - **Reverse mode.** Needs structured replacements for the `goto` in replay and reverse code.
 - **Build.** The CMake build does not compile `metal.mm` yet and gets the stubs.

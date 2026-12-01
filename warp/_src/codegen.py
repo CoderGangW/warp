@@ -8140,12 +8140,55 @@ def metal_element_accessors(line: str) -> str:
         line = rewritten
 
 
+def metal_native_snippet(snippet: str) -> str:
+    """Return a native snippet with the integer type spellings that Metal lacks replaced.
+
+    Metal has 64-bit integers but not the ``long long`` spelling of them.
+    """
+    return re.sub(r"\blong long\b", "long", re.sub(r"\bunsigned long long\b", "ulong", snippet))
+
+
+_METAL_TILE_FUNCTION_CALL = re.compile(r"^(\s*)(var_\w+) = wp::tile_(map|unary_map|binary_map|reduce)\((.*)\);$")
+
+
+def metal_tile_function_calls(line: str) -> str:
+    """Write out a tile operation that takes a function as a loop over the tile's elements.
+
+    The native headers wrap the function in a lambda, which Metal does not have. For example,
+    ``x = wp::tile_binary_map(f, a, b);`` becomes a loop that sets each element of ``x`` to
+    ``f`` of the matching elements of ``a`` and ``b``, and ``wp::tile_reduce`` becomes a loop
+    that folds the elements into the single element of ``x``. The loops carry ``WP_NO_UNROLL``,
+    which ``metal_builtin.h`` explains.
+    """
+    match = _METAL_TILE_FUNCTION_CALL.match(line)
+    if match is None:
+        return line
+
+    indentation, target, operation, arguments = match.groups()
+    function, *operands = arguments.split(", ")
+    if operation == "reduce":
+        (tile,) = operands
+        return (
+            f"{indentation}{{ auto _wp_value = wp::tile_operand({tile}, 0); "
+            f"WP_NO_UNROLL for (int _wp_i = 1; _wp_i < wp::tile_size({tile}); ++_wp_i) "
+            f"_wp_value = {function}(_wp_value, wp::tile_operand({tile}, _wp_i)); "
+            f"wp::tile_set({target}, 0, _wp_value); }}"
+        )
+
+    elements = ", ".join(f"wp::tile_operand({operand}, _wp_i)" for operand in operands)
+    return (
+        f"{indentation}WP_NO_UNROLL for (int _wp_i = 0; _wp_i < wp::tile_size({target}); ++_wp_i) "
+        f"wp::tile_set({target}, _wp_i, {function}({elements}));"
+    )
+
+
 def metal_structured_loops(lines: list[str]) -> list[str]:
     """Rewrite the goto-based loops of a forward body as structured loops.
 
     Metal Shading Language has no ``goto``. A loop is emitted as ``start_L:; ... goto start_L;
     end_L:;``, in which ``goto end_L`` leaves the loop and any ``goto start_L`` before the last
-    one starts the next iteration.
+    one starts the next iteration. The loops carry ``WP_NO_UNROLL``, which ``metal_builtin.h``
+    explains.
     """
     back_edges = {}
     for index, line in enumerate(lines):
@@ -8153,7 +8196,7 @@ def metal_structured_loops(lines: list[str]) -> list[str]:
             back_edges[match[1]] = index  # the last jump to a label closes its loop
 
     rewrites = (
-        (r"^(\s*)start_\w+:;", r"\1for (;;) {"),
+        (r"^(\s*)start_\w+:;", r"\1WP_NO_UNROLL for (;;) {"),
         (r"^(\s*)end_\w+:;", r"\1}"),
         (r"\bgoto start_\w+;", "continue;"),
         (r"\bgoto end_\w+;", "break;"),
@@ -8769,7 +8812,9 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
 
     body_forward = adj.blocks[0].body_forward
     if device == "metal":
-        body_forward = [metal_element_accessors(line) for line in metal_structured_loops(body_forward)]
+        body_forward = [
+            metal_tile_function_calls(metal_element_accessors(line)) for line in metal_structured_loops(body_forward)
+        ]
 
     for f in body_forward:
         if grid_stride and func_type == "kernel" and device == "cuda" and f.lstrip().startswith("return;"):

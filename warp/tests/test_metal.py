@@ -26,7 +26,8 @@ def run_on_cpu_and_metal(run):
     return run("cpu"), run("metal")
 
 
-@wp.func
+# Metal ignores the hint to keep this function out of line.
+@wp.func(inline=False)
 def square_plus(x: float, offset: float):
     return x * x + offset
 
@@ -291,6 +292,107 @@ def printf_kernel(out: wp.array[int]):
     if i < 0:
         wp.printf("unexpected index %d\n", i)
     out[i] = i
+
+
+TILE = 8
+
+
+@wp.func
+def scaled_difference(a: float, b: float):
+    return 2.0 * a - b
+
+
+def create_tile_solve_kernel(size: int):
+    @wp.kernel(module="unique")
+    def tile_solve_kernel(
+        a: wp.array3d[float],
+        b: wp.array2d[float],
+        x_upper: wp.array2d[float],
+        x_lower: wp.array2d[float],
+        factor_upper: wp.array3d[float],
+        factor_lower: wp.array3d[float],
+    ):
+        i = wp.tid()
+        rhs = wp.tile_load(b[i], shape=size)
+
+        upper = wp.tile_load(a[i], shape=(size, size), storage="shared")
+        wp.tile_cholesky_inplace(upper, fill_mode="upper")
+        wp.tile_store(x_upper[i], wp.tile_cholesky_solve(upper, rhs, fill_mode="upper"))
+        wp.tile_store(factor_upper[i], upper)
+
+        lower = wp.tile_load(a[i], shape=(size, size), storage="shared")
+        wp.tile_cholesky_inplace(lower)
+        wp.tile_store(x_lower[i], wp.tile_cholesky_solve(lower, rhs))
+        wp.tile_store(factor_lower[i], lower)
+
+    return tile_solve_kernel
+
+
+@wp.kernel
+def tile_map_kernel(
+    x: wp.array2d[float],
+    y: wp.array2d[float],
+    out: wp.array2d[float],
+    sums: wp.array[float],
+    padded: wp.array2d[float],
+):
+    i = wp.tid()
+    a = wp.tile_load(x[i], shape=TILE)
+    b = wp.tile_load(y[i], shape=TILE)
+    c = wp.tile_map(scaled_difference, a, b)
+    wp.tile_store(out[i], wp.tile_map(wp.mul, c, 0.5))
+    sums[i] = wp.tile_reduce(wp.add, c)[0]
+
+    # A tile that extends past the end of the array loads zeros there and stores only what fits.
+    tail = wp.tile_load(x[i], shape=TILE, offset=TILE // 2)
+    wp.tile_store(padded[i], wp.tile_map(wp.add, tail, 1.0), offset=TILE // 2)
+
+
+@wp.kernel
+def tile_matmul_kernel(a: wp.array3d[float], b: wp.array3d[float], out: wp.array3d[float]):
+    i = wp.tid()
+    ta = wp.tile_load(a[i], shape=(TILE, 4), storage="shared")
+    tb = wp.tile_load(b[i], shape=(TILE, 4), storage="shared")
+    product = wp.tile_zeros(shape=(TILE, TILE), dtype=float, storage="shared")
+    product += wp.tile_matmul(ta, wp.tile_transpose(tb))
+    wp.tile_store(out[i], product)
+
+
+mat77 = wp.types.matrix((7, 7), float)
+
+
+@wp.func
+def product77(x: mat77, y: mat77):
+    return x * y
+
+
+@wp.func
+def transpose77(x: mat77):
+    return wp.transpose(x)
+
+
+@wp.kernel
+def matrix_chain_kernel(a: wp.array[mat77], b: wp.array[mat77], out: wp.array[mat77], out_functions: wp.array[mat77]):
+    i = wp.tid()
+    p = a[i] * b[i]
+    q = wp.transpose(p) + a[i] * 2.0 - b[i]
+    out[i] = q * wp.transpose(a[i]) * p
+
+    # the same chain through user functions
+    p = product77(a[i], b[i])
+    q = transpose77(p) + a[i] * 2.0 - b[i]
+    out_functions[i] = product77(product77(q, transpose77(a[i])), p)
+
+
+@wp.func_native(snippet="return __builtin_ctzll((unsigned long long)x);")
+def count_trailing_zeros(x: wp.uint64) -> int: ...
+
+
+@wp.kernel
+def native_snippet_kernel(x: wp.array[wp.uint64], out: wp.array[int]):
+    i = wp.tid()
+    block_total = wp.tile_scan_inclusive(wp.tile(count_trailing_zeros(x[i])))
+    out[i] = block_total[wp.block_dim() - 1] + wp.block_dim()
 
 
 # Metal cannot run the next three kernels, which share their module with the kernels above.
@@ -725,6 +827,121 @@ class TestMetal(unittest.TestCase):
         out = wp.zeros(8, dtype=int, device="metal")
         wp.launch(printf_kernel, dim=8, outputs=[out], device="metal")
         np.testing.assert_array_equal(out.numpy(), np.arange(8))
+
+    def test_tile_cholesky(self):
+        """Tiled launches run one thread per block, which factors and solves a system on its own.
+
+        The GPU compiler unrolls loops this short unless they are marked, which loses elements of
+        the factor, see ``WP_NO_UNROLL`` in ``metal_builtin.h``.
+        """
+        rng = np.random.default_rng(42)
+        count = 16
+
+        def check(size):
+            kernel = create_tile_solve_kernel(size)
+            m = rng.standard_normal((count, size, size)).astype(np.float32)
+            a = m @ m.transpose(0, 2, 1) + size * np.eye(size, dtype=np.float32)
+            b = rng.standard_normal((count, size)).astype(np.float32)
+
+            def run(device):
+                outputs = [wp.zeros((count, size), dtype=float, device=device) for _ in range(2)]
+                outputs += [wp.zeros((count, size, size), dtype=float, device=device) for _ in range(2)]
+                inputs = [wp.array(a, dtype=float, device=device), wp.array(b, dtype=float, device=device)]
+                wp.launch_tiled(kernel, dim=[count], inputs=inputs, outputs=outputs, block_dim=32, device=device)
+                return [output.numpy() for output in outputs]
+
+            cpu, metal = run_on_cpu_and_metal(run)
+            for cpu_output, metal_output in zip(cpu, metal, strict=True):
+                np.testing.assert_allclose(metal_output, cpu_output, rtol=1e-4, atol=1e-5)
+            x_upper, x_lower, factor_upper, factor_lower = metal
+            solution = np.linalg.solve(a, b[..., None])[..., 0]
+            np.testing.assert_allclose(x_upper, solution, rtol=1e-3, atol=1e-4)
+            np.testing.assert_allclose(x_lower, solution, rtol=1e-3, atol=1e-4)
+            np.testing.assert_allclose(factor_lower, np.linalg.cholesky(a), rtol=1e-3, atol=1e-4)
+            np.testing.assert_allclose(factor_upper, factor_lower.transpose(0, 2, 1), rtol=1e-4, atol=1e-5)
+
+        for size in (6, 9):
+            with self.subTest(size=size):
+                check(size)
+
+    def test_large_matrix_chain(self):
+        """Functions that take large matrices are inlined, which keeps the by-value arguments intact.
+
+        The GPU compiler has produced wrong results for this kernel when the matrix functions
+        stayed out of line, see ``metal_builtin.h``.
+        """
+        rng = np.random.default_rng(42)
+        a = rng.standard_normal((16, 7, 7)).astype(np.float32)
+        b = rng.standard_normal((16, 7, 7)).astype(np.float32)
+
+        def run(device):
+            outputs = [wp.zeros(16, dtype=mat77, device=device) for _ in range(2)]
+            inputs = [wp.array(a, dtype=mat77, device=device), wp.array(b, dtype=mat77, device=device)]
+            wp.launch(matrix_chain_kernel, dim=16, inputs=inputs, outputs=outputs, device=device)
+            return [output.numpy() for output in outputs]
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        p = a @ b
+        q = p.transpose(0, 2, 1) + 2.0 * a - b
+        expected = q @ a.transpose(0, 2, 1) @ p
+        for cpu_output, metal_output in zip(cpu, metal, strict=True):
+            np.testing.assert_allclose(metal_output, cpu_output, rtol=1e-4, atol=1e-3)
+            np.testing.assert_allclose(metal_output, expected, rtol=1e-3, atol=1e-2)
+
+    def test_tile_maps(self):
+        rng = np.random.default_rng(42)
+        count = 16
+        x = rng.integers(-8, 9, (count, TILE)).astype(np.float32)
+        y = rng.integers(-8, 9, (count, TILE)).astype(np.float32)
+
+        def run(device):
+            outputs = [
+                wp.zeros((count, TILE), dtype=float, device=device),
+                wp.zeros(count, dtype=float, device=device),
+                wp.zeros((count, TILE), dtype=float, device=device),
+            ]
+            inputs = [wp.array(x, dtype=float, device=device), wp.array(y, dtype=float, device=device)]
+            wp.launch_tiled(tile_map_kernel, dim=[count], inputs=inputs, outputs=outputs, block_dim=32, device=device)
+            return [output.numpy() for output in outputs]
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        for cpu_output, metal_output in zip(cpu, metal, strict=True):
+            np.testing.assert_array_equal(metal_output, cpu_output)
+        np.testing.assert_array_equal(metal[0], 0.5 * (2.0 * x - y))
+        np.testing.assert_array_equal(metal[1], (2.0 * x - y).sum(axis=1))
+        expected = np.zeros_like(x)
+        expected[:, TILE // 2 :] = x[:, TILE // 2 :] + 1.0
+        np.testing.assert_array_equal(metal[2], expected)
+
+    def test_tile_matmul(self):
+        rng = np.random.default_rng(42)
+        count = 16
+        a = rng.integers(-4, 5, (count, TILE, 4)).astype(np.float32)
+        b = rng.integers(-4, 5, (count, TILE, 4)).astype(np.float32)
+
+        def run(device):
+            out = wp.zeros((count, TILE, TILE), dtype=float, device=device)
+            inputs = [wp.array(a, dtype=float, device=device), wp.array(b, dtype=float, device=device)]
+            wp.launch_tiled(tile_matmul_kernel, dim=[count], inputs=inputs, outputs=[out], block_dim=32, device=device)
+            return out.numpy()
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        np.testing.assert_array_equal(metal, cpu)
+        np.testing.assert_array_equal(metal, a @ b.transpose(0, 2, 1))
+
+    def test_native_snippet(self):
+        """A native snippet of portable code is compiled for Metal as it is written."""
+        values = (np.uint64(1) << np.arange(40, dtype=np.uint64)) * np.uint64(3)
+
+        def run(device):
+            out = wp.zeros(values.size, dtype=int, device=device)
+            inputs = [wp.array(values, dtype=wp.uint64, device=device)]
+            wp.launch(native_snippet_kernel, dim=values.size, inputs=inputs, outputs=[out], device=device)
+            return out.numpy()
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        np.testing.assert_array_equal(metal, cpu)
+        np.testing.assert_array_equal(metal, np.arange(40) + 1)
 
     def test_array_views(self):
         """Kernels write through views that start inside an allocation or step through it."""

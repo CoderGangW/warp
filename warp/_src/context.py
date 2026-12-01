@@ -1547,7 +1547,8 @@ def func(
             ``__noinline__``).
 
     The inline hint covers the generated adjoint as well as the forward function, and is
-    lowered per backend so the decorated function stays valid for CPU and CUDA.
+    lowered per backend so the decorated function stays valid for CPU and CUDA. The Metal
+    backend ignores the hint.
 
     See also:
         :func:`warp.kernel` for defining kernels that can be launched on devices.
@@ -3916,12 +3917,21 @@ class ModuleBuilder:
         functions = []
         for func in self.functions:
             func_source = ""
-            if func.native_snippet is not None:
-                reason = "is a native snippet"
-            elif func.adj.uses_grad_call:
+            if func.adj.uses_grad_call:
                 reason = "uses wp.grad()"
             elif any(warp._src.types.is_reference(arg.type) for arg in func.adj.args):
                 reason = "has reference parameters"
+            elif func.native_snippet is not None:
+                # The snippet is compiled as written. If Metal rejects it, the function is left out below.
+                func_source = codegen.codegen_snippet(
+                    func.adj,
+                    name=func.native_func,
+                    snippet=codegen.metal_native_snippet(func.native_snippet),
+                    adj_snippet=None,
+                    replay_snippet=None,
+                    forward_only=True,
+                )
+                reason = static_reason(func_source)
             else:
                 func_source = codegen.codegen_func(
                     func.adj,
@@ -3932,6 +3942,9 @@ class ModuleBuilder:
                     inline_hint=func.inline_hint,
                 )
                 reason = static_reason(func_source)
+            passed = [arg.type for arg in func.adj.args] + [var.type for var in func.adj.return_var or ()]
+            if func_source and any(_metal_is_large_value(t) for t in passed):
+                func_source = _METAL_INLINE_BEGIN + func_source + _METAL_INLINE_END
             functions.append([func.native_func, func.key, func_source, reason])
 
         kernels = []
@@ -4160,6 +4173,22 @@ class ModuleBuilder:
 
 # Starts the first line of a generated Metal source, which lists the kernels left out of it.
 _METAL_UNSUPPORTED_PREFIX = "// kernels that Metal cannot run: "
+
+# A generated function that takes or returns a large vector or matrix is inlined into its callers,
+# like the functions of the runtime header, where metal_builtin.h explains why. Inlining every
+# function would make the kernels of large modules too big to compile in reasonable time.
+_METAL_INLINE_BEGIN = "#pragma clang attribute push(__attribute__((always_inline)), apply_to = function)\n"
+_METAL_INLINE_END = "#pragma clang attribute pop\n"
+_METAL_INLINE_COMPONENTS = 16
+
+
+def _metal_is_large_value(t) -> bool:
+    """Return whether ``t`` is, or as a struct holds, a vector or matrix that Metal must not pass out of line."""
+    if warp._src.types.type_is_composite(t):
+        return t._length_ > _METAL_INLINE_COMPONENTS
+    if warp._src.types.type_is_struct(t):
+        return any(_metal_is_large_value(var.type) for var in t.vars.values())
+    return False
 
 
 def _metal_compile_diagnostics(source: str, fast_math: bool) -> str | None:
@@ -12411,6 +12440,10 @@ def _resolve_launch_block_dim(device: Device, block_dim: int | None, *, enable_c
 
     if block_dim is None or block_dim <= 0:
         block_dim = 256
+
+    if device.is_metal:
+        # Blocks have one thread on Metal, like CPU blocks by default: threads do not cooperate on tiles.
+        return 1
 
     if not device.is_cpu:
         return block_dim
