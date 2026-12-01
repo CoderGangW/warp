@@ -584,6 +584,8 @@ def main(argv: list[str] | None = None) -> int:
             "native/coloring.cpp",
             "native/deterministic.cpp",
         ]
+        if platform.system() == "Darwin":
+            cpp_sources.append("native/metal.mm")
         warp_cpp_paths = [os.path.join(build_path, cpp) for cpp in cpp_sources]
 
         if args.cuda_path is None:

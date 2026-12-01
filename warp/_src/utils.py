@@ -270,7 +270,7 @@ def array_scan(
         apic_capture.track_array(in_array)
         apic_capture.track_array(out_array)
 
-    if in_array.device.is_cpu:
+    if not in_array.device.is_cuda:
         if scalar_type == wp.int32:
             native_func = runtime.core.wp_array_scan_int_host
         elif scalar_type == wp.int64:
@@ -293,7 +293,7 @@ def array_scan(
         else:
             raise RuntimeError(f"Unsupported data type: {type_repr(in_array.dtype)}")
 
-    if in_array.device.is_cpu:
+    if not in_array.device.is_cuda:
         native_func(in_array.ptr, out_array.ptr, in_array.size, in_stride, out_stride, type_length, inclusive)
         return
 
@@ -405,7 +405,7 @@ def radix_sort_pairs(
         apic_capture.track_array(keys)
         apic_capture.track_array(values)
 
-    if keys.device.is_cpu:
+    if not keys.device.is_cuda:
         if keys.dtype == wp.int32:
             runtime.core.wp_radix_sort_pairs_int_host(keys.ptr, values.ptr, count, begin_bit, end_bit, value_size)
         elif keys.dtype == wp.uint32:
@@ -596,7 +596,7 @@ def segmented_sort_pairs(
         apic_capture.track_array(segment_start_indices)
         apic_capture.track_array(segment_end_indices)
 
-    if keys.device.is_cpu:
+    if not keys.device.is_cuda:
         if keys.dtype == wp.int32 and values.dtype == wp.int32:
             success = runtime.core.wp_segmented_sort_pairs_int_host(
                 keys.ptr,
@@ -727,7 +727,7 @@ def runlength_encode(
         apic_capture.track_array(run_lengths)
         apic_capture.track_array(run_count)
 
-    if values.device.is_cpu:
+    if not values.device.is_cuda:
         if values.dtype == wp.int32:
             runtime.core.wp_runlength_encode_int_host(
                 values.ptr, run_values.ptr, run_lengths.ptr, run_count.ptr, value_count
@@ -923,7 +923,7 @@ def array_sum(
             return out.numpy()[0]
         return out
 
-    if values.device.is_cpu:
+    if not values.device.is_cuda:
         if scalar_type == wp.float32:
             native_func = context.runtime.core.wp_array_sum_float_host
         elif scalar_type == wp.float64:
@@ -1098,7 +1098,7 @@ def array_inner(
         out.zero_()
         return out
 
-    if a.device.is_cpu:
+    if not a.device.is_cuda:
         if scalar_type == wp.float32:
             native_func = context.runtime.core.wp_array_inner_float_host
         elif scalar_type == wp.float64:

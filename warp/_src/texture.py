@@ -395,6 +395,7 @@ class Texture:
         # Note: get_device() calls wp.init() if needed, so we must capture
         # self.runtime *after* this call to ensure it is not None.
         device = warp._src.context.get_device(device)
+        warp._src.context._check_native_object_support(device, "wp.Texture")
         self._runtime = warp._src.context.runtime
 
         # None selects a dtype-dependent default after the dtype is resolved.

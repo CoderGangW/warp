@@ -683,6 +683,9 @@ def build_dll_for_arch(
     # is the library being built with CUDA enabled?
     cuda_enabled = "WP_ENABLE_CUDA=1" if (cu_paths is not None) else "WP_ENABLE_CUDA=0"
 
+    # The Metal runtime is the only Objective-C++ source, so its presence enables the backend.
+    metal_enabled = any(cpp_path.endswith(".mm") for cpp_path in cpp_paths)
+
     if args.libmathdx_path:
         libmathdx_includes = f' -I"{args.libmathdx_path}/include"'
         mathdx_enabled = "WP_ENABLE_MATHDX=1"
@@ -848,7 +851,7 @@ def build_dll_for_arch(
             else:
                 version = ""
 
-        cpp_flags = f'-Werror -Wuninitialized {version} --std=c++17 -fno-rtti -DWP_BUILD_DLL -D{cuda_enabled} -D{mathdx_enabled} -D{cuda_compat_enabled} -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -D_GLIBCXX_USE_CXX11_ABI=0 -I"{native_dir}" {includes} '
+        cpp_flags = f'-Werror -Wuninitialized {version} --std=c++17 -fno-rtti -DWP_BUILD_DLL -D{cuda_enabled} -DWP_ENABLE_METAL={int(metal_enabled)} -D{mathdx_enabled} -D{cuda_compat_enabled} -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -D_GLIBCXX_USE_CXX11_ABI=0 -I"{native_dir}" {includes} '
 
         if mode == "debug":
             cpp_flags += "-Og -g -D_DEBUG -DWP_ENABLE_DEBUG=1"
@@ -874,7 +877,7 @@ def build_dll_for_arch(
             for cpp_path in cpp_paths:
                 cpp_out = cpp_path + _obj_tag + ".o"
                 ld_inputs.append(quote(cpp_out))
-                extra_flags = ""
+                extra_flags = " -fobjc-arc" if cpp_path.endswith(".mm") else ""
                 cpp_cmd = f'{cpp_compiler} {cpp_flags}{extra_flags} -c "{cpp_path}" -o "{cpp_out}"'
                 cpp_cmds.append(cpp_cmd)
 
@@ -924,6 +927,9 @@ def build_dll_for_arch(
                         ld_inputs.append(f"-lnvJitLink -L{quote(args.libmathdx_path + '/lib')} -lmathdx")
                     else:
                         ld_inputs.append(f"-lnvJitLink_static -L{quote(args.libmathdx_path + '/lib')} -lmathdx_static")
+
+            if metal_enabled:
+                ld_inputs.append("-framework Metal -framework Foundation")
 
             if args.jobs <= 1:
                 with ScopedTimer("build_cuda", active=args.verbose):

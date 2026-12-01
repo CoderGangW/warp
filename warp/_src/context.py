@@ -3884,9 +3884,35 @@ class ModuleBuilder:
                 )
         return source
 
+    def _check_metal_support(self):
+        """Raise for module contents that the Metal backend cannot generate code for."""
+        reasons = []
+        reasons += [f"struct '{struct.key}'" for struct in self.structs]
+        reasons += [f"native snippet '{func.key}'" for func in self.functions if func.native_snippet is not None]
+        reasons += [f"wp.grad() in function '{func.key}'" for func in self.functions if func.adj.uses_grad_call]
+        reasons += [
+            f"reference parameter '{arg.label}' of function '{func.key}'"
+            for func in self.functions
+            for arg in func.adj.args
+            if warp._src.types.is_reference(arg.type)
+        ]
+        reasons += [
+            f"deterministic mode in kernel '{kernel.key}'"
+            for kernel in self.kernels
+            if kernel.adj.det_meta is not None and kernel.adj.det_meta.needs_deterministic
+        ]
+        if reasons:
+            raise WarpCodegenError(
+                f"Module '{self.module.name}' cannot be compiled for the Metal device, "
+                f"which does not support: {', '.join(reasons)}"
+            )
+
     def codegen(self, device):
         source = ""
         constant_params_ctype = None
+
+        if device == "metal":
+            self._check_metal_support()
 
         if device != "cpu":
             for kernel in self.kernels:
@@ -4008,14 +4034,22 @@ class ModuleBuilder:
 
         # Generate adjoints: custom grads first, then other functions
         # This ensures custom grads are defined before any auto-adjoints that call them
-        source += self._codegen_functions(custom_grad_functions + other_functions, device, reverse_only=True)
+        # Metal modules are forward-only.
+        if device != "metal":
+            source += self._codegen_functions(custom_grad_functions + other_functions, device, reverse_only=True)
 
         # Pass 3: Forward functions that use wp.grad()
         # These must come after pass 2 because they call adjoint functions
         source += self._codegen_functions(grad_functions, device, forward_only=True)
 
+        if device == "metal":
+            warp._src.codegen.metal_check_support(source, f"module '{self.module.name}'")
+
         for kernel in self.kernels:
-            source += warp._src.codegen.codegen_kernel(kernel, device=device, options=self.options)
+            kernel_source = warp._src.codegen.codegen_kernel(kernel, device=device, options=self.options)
+            if device == "metal":
+                warp._src.codegen.metal_check_support(kernel_source, f"kernel '{kernel.key}'")
+            source += kernel_source
             source += warp._src.codegen.codegen_module(kernel, device=device, options=self.options)
 
         # Detect whether this module uses bfloat16; if not, define WP_NO_BFLOAT16
@@ -4033,6 +4067,9 @@ class ModuleBuilder:
         if device == "cpu":
             extra_preamble = self.options.get("extra_cpu_preamble", "")
             module_header = warp._src.codegen.cpu_module_header.format(block_dim=self.options["block_dim"])
+        elif device == "metal":
+            extra_preamble = ""
+            module_header = warp._src.codegen.metal_module_header()
         else:
             extra_preamble = self.options.get("extra_cuda_preamble", "")
             module_header = warp._src.codegen.cuda_module_header.format(block_dim=self.options["block_dim"])
@@ -4098,6 +4135,8 @@ class ModuleExec:
                     # use CUDA context guard to avoid side effects during garbage collection
                     with self.device.context_guard:
                         runtime.core.wp_cuda_unload_module(self.device.context, self.handle)
+                elif self.device.is_metal:
+                    runtime.core.wp_metal_unload_module(self.handle)
                 else:
                     runtime.llvm.wp_unload_obj(self.handle.encode("utf-8"))
             except (TypeError, AttributeError):
@@ -4248,6 +4287,16 @@ class ModuleExec:
                 forward_smem_shortfall=forward_smem_shortfall,
                 backward_smem_shortfall=backward_smem_shortfall,
             )
+
+        elif self.device.is_metal:
+            # Metal kernels have no backward entry point.
+            forward_name = warp._src.codegen.metal_kernel_forward_name(kernel, name=name)
+            forward = runtime.core.wp_metal_get_kernel(self.handle, forward_name.encode("utf-8"))
+            if not forward:
+                raise RuntimeError(
+                    f"Failed to load kernel '{kernel.key}' on device '{self.device}': {runtime.get_error_string()}"
+                )
+            hooks = KernelHooks(forward, None)
 
         else:
             func = ctypes.CFUNCTYPE(None)
@@ -4844,6 +4893,12 @@ class Module:
         """
         module_name_short = self.get_module_identifier(block_dim=block_dim)
 
+        if device and device.is_metal:
+            # The runtime header is part of the generated source, so a module cached with a
+            # different version of the header is stale.
+            header = warp._src.codegen.metal_module_header()
+            return f"{module_name_short}.{hashlib.sha256(header.encode()).hexdigest()[:8]}.metal"
+
         if device and device.is_cpu:
             resolved_flags = _resolve_cpu_compiler_flags(
                 self.options["cpu_compiler_flags"], warp.config.cpu_compiler_flags
@@ -4945,10 +5000,10 @@ class Module:
             self.failed_builds[(device.context, active_block_dim)] = error
 
     @synchronized(_codegen_lock)
-    def _run_codegen(self, options: dict, is_cpu: bool) -> tuple[str, str, dict, list, list]:
+    def _run_codegen(self, options: dict, is_cpu: bool, is_metal: bool = False) -> tuple[str, str, dict, list, list]:
         """Run the Python-side codegen window.
 
-        Returns ``(source, ext, meta, ltoirs, fatbins)``: the emitted C++/CUDA
+        Returns ``(source, ext, meta, ltoirs, fatbins)``: the emitted C++/CUDA/Metal
         source, its file extension, the metadata dict, and snapshots of the
         builder's LTO-IR and fatbin collections.
 
@@ -4958,18 +5013,19 @@ class Module:
         Clang invocation runs after this returns, so N modules still compile
         in parallel -- only the cheap codegen window serialises.
         """
+        if is_metal:
+            target, ext = "metal", "metal"
+        elif is_cpu:
+            target, ext = "cpu", "cpp"
+        else:
+            target, ext = "cuda", "cu"
         builder = ModuleBuilder(
             self,
             options,
             hasher=self.hashers.get(options["block_dim"], None),
-            target="cpu" if is_cpu else "cuda",
+            target=target,
         )
-        if is_cpu:
-            ext = "cpp"
-            source = builder.codegen("cpu")
-        else:
-            ext = "cu"
-            source = builder.codegen("cuda")
+        source = builder.codegen(target)
         meta = builder.build_meta()
         ltoirs, fatbins = builder.get_link_inputs()
         return source, ext, meta, ltoirs, fatbins
@@ -5016,14 +5072,16 @@ class Module:
         if output_arch is None:
             output_arch = self._get_compile_arch(device)  # Will remain at None if device is CPU
 
-        # output_arch is None for CPU targets, set to a SM architecture for CUDA
-        is_cpu = output_arch is None
+        # output_arch is None for CPU and Metal targets, set to a SM architecture for CUDA
+        is_metal = device is not None and device.is_metal
+        is_cpu = output_arch is None and not is_metal
+        is_cuda = output_arch is not None
 
         options = options | {"output_arch": output_arch}
 
         # Reject cluster_dim > 1 when the compile target drops the cluster
         # attribute (status == "dropped"); see _cluster_dim_target_status.
-        if not is_cpu and output_arch < 90:
+        if is_cuda and output_arch < 90:
             device_arch = device.arch if device is not None else None
             if _cluster_dim_target_status(device_arch, output_arch) == "dropped":
                 # Validate the same live unique-kernel set that codegen emits.
@@ -5052,7 +5110,7 @@ class Module:
         active_block_dim = options["block_dim"]
 
         # Resolve the arch suffix once for both the output filename and the build call
-        if not is_cpu:
+        if is_cuda:
             init()
             arch_suffix = _validate_cuda_arch_suffix(
                 output_arch,
@@ -5097,7 +5155,9 @@ class Module:
         # failing kernel and continuing would leave the module claiming
         # kernels its binary does not contain.
         try:
-            source_str, source_code_ext, meta, ltoir_values, fatbin_values = self._run_codegen(options, is_cpu)
+            source_str, source_code_ext, meta, ltoir_values, fatbin_values = self._run_codegen(
+                options, is_cpu, is_metal
+            )
         except Exception as e:
             self._record_build_failure(device, is_cpu, active_block_dim, e)
             raise
@@ -5115,12 +5175,12 @@ class Module:
             # Default to O2 for CPU, O3 for CUDA
             opt = 2 if is_cpu else 3
 
-        if opt != 3 and not is_cpu and runtime.toolkit_version is not None and runtime.toolkit_version < (12, 9):
+        if opt != 3 and is_cuda and runtime.toolkit_version is not None and runtime.toolkit_version < (12, 9):
             log_warning("Optimization level other than 3 has no effect on CUDA versions prior to 12.9.", once=True)
 
         if (
             opt == 0
-            and not is_cpu
+            and is_cuda
             and not options["llvm_cuda"]
             and runtime.toolkit_version is not None
             and runtime.toolkit_version >= (13, 1)
@@ -5149,7 +5209,10 @@ class Module:
         output_path = os.path.join(build_dir, output_name)
 
         try:
-            if is_cpu:
+            if is_metal:
+                # The Metal source is the cached artifact: the device compiles it when the module loads.
+                shutil.copyfile(source_code_path, output_path)
+            elif is_cpu:
                 # build object code
                 with warp.ScopedTimer("Compile x86", active=warp.config.log_level <= warp.LOG_DEBUG):
                     warp._src.build.build_cpu(
@@ -5397,6 +5460,27 @@ class Module:
                 )
                 self.execs[(None, active_block_dim)] = module_exec
 
+            elif device.is_metal:
+                metal_module = runtime.core.wp_metal_load_module(binary_path.encode("utf-8"), int(options["fast_math"]))
+                if not metal_module:
+                    module_load_timer.extra_msg = " (error)"
+                    raise RuntimeError(
+                        f"Failed to compile Metal module '{self.name}' ({module_load_diagnostics}):\n"
+                        f"{runtime.get_error_string()}"
+                    )
+                module_exec = ModuleExec(
+                    metal_module,
+                    module_hash,
+                    device,
+                    meta,
+                    active_block_dim,
+                    output_arch,
+                    det_launch_meta_map,
+                    self.hashers[active_block_dim].kernel_hashes,
+                    binary_path=binary_path,
+                )
+                self.execs[(device.context, active_block_dim)] = module_exec
+
             elif device.is_cuda:
                 cuda_module = warp._src.build.load_cuda(binary_path, device)
                 if cuda_module is not None:
@@ -5635,6 +5719,32 @@ class CpuPinnedAllocator:
         runtime.core.wp_free_pinned(ptr)
 
 
+class MetalAllocator:
+    """Allocator for arrays on the Metal device.
+
+    Each allocation is a Metal buffer in memory shared by the CPU and the GPU. The pointer
+    returned is the buffer's host address, so host code reads and writes the memory directly
+    and kernel launches translate it to the address the GPU uses.
+    """
+
+    deallocate_requires_context_guard = False
+    memory_kind = MemoryKind.HOST
+
+    def __init__(self, device):
+        if not device.is_metal:
+            raise ValueError(f"MetalAllocator requires a Metal device, got '{device}'")
+        self.device = device
+
+    def allocate(self, size_in_bytes):
+        ptr = runtime.core.wp_metal_alloc(size_in_bytes)
+        if not ptr:
+            raise RuntimeError(f"Failed to allocate {size_in_bytes} bytes on device '{self.device}'")
+        return ptr
+
+    def deallocate(self, ptr, size_in_bytes):
+        runtime.core.wp_metal_free(ptr)
+
+
 class CudaDefaultAllocator:
     deallocate_requires_context_guard = True
     memory_kind = MemoryKind.CUDA_DEVICE
@@ -5745,6 +5855,15 @@ class CudaManagedAllocator:
         # cudaFree() is valid for cudaMallocManaged() allocations, so managed
         # deallocation can use the same native path as default CUDA allocations.
         runtime.core.wp_free_device_default(None, ptr)
+
+
+def _check_native_object_support(device, name: str) -> None:
+    """Raise if ``device`` cannot hold native acceleration structures such as BVHs and meshes.
+
+    Kernels on the Metal device have no counterpart of the native code that queries them.
+    """
+    if device.is_metal:
+        raise RuntimeError(f"{name} is not supported on device '{device}'")
 
 
 class ContextGuard:
@@ -6110,17 +6229,21 @@ class Device:
             - ``None`` if IPC support could not be determined.
 
         is_primary (bool): Indicates whether this device's CUDA context is also the device's primary context.
+        is_metal (bool): Indicates whether the device is a Metal device, which runs kernels on an Apple GPU.
+            Arrays on a Metal device are in memory shared with the CPU. A Metal device is neither
+            a CPU device nor a CUDA device.
         uuid (str): The UUID of the CUDA device. The UUID is in the same format used by ``nvidia-smi -L``.
             ``None`` for CPU devices.
         pci_bus_id (str): An identifier for the CUDA device in the format ``[domain]:[bus]:[device]``, in which
             ``domain``, ``bus``, and ``device`` are all hexadecimal values. ``None`` for CPU devices.
     """
 
-    def __init__(self, runtime, alias, ordinal=-1, is_primary=False, context=None):
+    def __init__(self, runtime, alias, ordinal=-1, is_primary=False, context=None, is_metal=False):
         self.runtime = runtime
         self.alias = alias
         self.ordinal = ordinal
         self.is_primary = is_primary
+        self.is_metal = is_metal
 
         # context can be None to avoid acquiring primary contexts until the device is used
         self._context = context
@@ -6142,8 +6265,12 @@ class Device:
         self.context_guard = ContextGuard(self)
 
         if self.ordinal == -1:
-            # CPU device
-            self.name = platform.processor() or "CPU"
+            # CPU or Metal device. Metal arrays are in memory shared with the CPU,
+            # so both devices use the host memory operations.
+            if is_metal:
+                self.name = runtime.core.wp_metal_device_name().decode()
+            else:
+                self.name = platform.processor() or "CPU"
             self.arch = 0
             self.sm_count = 0
             self.max_shared_memory_per_block = 0
@@ -6164,8 +6291,11 @@ class Device:
             self.memset = runtime.core.wp_memset_host
             self.memtile = runtime.core.wp_memtile_host
 
-            self.default_allocator = CpuDefaultAllocator(self)
-            self.pinned_allocator = CpuPinnedAllocator(self)
+            if is_metal:
+                self.default_allocator = self.pinned_allocator = MetalAllocator(self)
+            else:
+                self.default_allocator = CpuDefaultAllocator(self)
+                self.pinned_allocator = CpuPinnedAllocator(self)
 
         elif ordinal >= 0 and ordinal < runtime.core.wp_cuda_device_get_count():
             # CUDA device
@@ -6275,7 +6405,7 @@ class Device:
     @property
     def is_cpu(self) -> bool:
         """A boolean indicating whether the device is a CPU device."""
-        return self.ordinal < 0
+        return self.ordinal < 0 and not self.is_metal
 
     @property
     def is_cuda(self) -> bool:
@@ -6333,7 +6463,7 @@ class Device:
         Raises:
             RuntimeError: The device is not a CUDA device.
         """
-        if self.context:
+        if self.is_cuda and self.context:
             return self._stream
         else:
             raise RuntimeError(f"Device {self} is not a CUDA device")
@@ -6442,7 +6572,7 @@ class Device:
             return False
 
     def make_current(self):
-        if self.context is not None:
+        if self.is_cuda and self.context is not None:
             self.runtime.core.wp_cuda_context_set_current(self.context)
 
     def can_access(self, other):
@@ -6494,8 +6624,8 @@ class Device:
             ``"ptx"``, ``"cubin"``, or ``None`` for CPU devices.
         """
 
-        if self.is_cpu:
-            # CPU devices don't use CUDA compilation
+        if not self.is_cuda:
+            # only CUDA devices use CUDA compilation
             return None
 
         if not self.is_cubin_supported:
@@ -6541,7 +6671,7 @@ class Device:
             The compute capability version (e.g., 75 for ``sm_75``) to use for compilation,
             or ``None`` for CPU devices which don't use CUDA compilation.
         """
-        if self.is_cpu:
+        if not self.is_cuda:
             return None
 
         _validate_cuda_device_arch(self.arch, self.runtime.toolkit_version, self.alias)
@@ -8810,6 +8940,32 @@ class Runtime:
             ]
             self.core.wp_balance_coloring.restype = ctypes.c_float
 
+            self.core.wp_metal_get_context.argtypes = []
+            self.core.wp_metal_get_context.restype = ctypes.c_void_p
+            self.core.wp_metal_device_name.argtypes = []
+            self.core.wp_metal_device_name.restype = ctypes.c_char_p
+            self.core.wp_metal_alloc.argtypes = [ctypes.c_size_t]
+            self.core.wp_metal_alloc.restype = ctypes.c_void_p
+            self.core.wp_metal_free.argtypes = [ctypes.c_void_p]
+            self.core.wp_metal_free.restype = None
+            self.core.wp_metal_load_module.argtypes = [ctypes.c_char_p, ctypes.c_int]
+            self.core.wp_metal_load_module.restype = ctypes.c_void_p
+            self.core.wp_metal_unload_module.argtypes = [ctypes.c_void_p]
+            self.core.wp_metal_unload_module.restype = None
+            self.core.wp_metal_get_kernel.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            self.core.wp_metal_get_kernel.restype = ctypes.c_void_p
+            self.core.wp_metal_launch_kernel.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.c_int,
+            ]
+            self.core.wp_metal_launch_kernel.restype = ctypes.c_bool
+
             self.core.wp_init.argtypes = [ctypes.c_char_p]
             self.core.wp_init.restype = ctypes.c_int
 
@@ -8850,6 +9006,16 @@ class Runtime:
         self.cpu_device = Device(self, "cpu")
         self.device_map["cpu"] = self.cpu_device
         self.context_map[None] = self.cpu_device
+
+        # Register the Metal device where the Apple GPU can run it. It is opt-in: it is not
+        # the default device and get_devices() does not list it, because it supports only a
+        # subset of Warp so far.
+        self.metal_device = None
+        metal_context = self.core.wp_metal_get_context()
+        if metal_context:
+            self.metal_device = Device(self, "metal", context=metal_context, is_metal=True)
+            self.device_map["metal"] = self.metal_device
+            self.context_map[metal_context] = self.metal_device
 
         self.is_cuda_enabled = bool(self.core.wp_is_cuda_enabled())
         self.is_cuda_compatibility_enabled = bool(self.core.wp_is_cuda_compatibility_enabled())
@@ -8996,6 +9162,9 @@ class Runtime:
             alias_str = f'"{self.cpu_device.alias}"'
             name_str = f'"{self.cpu_device.name}"'
             greeting.append(f"     {alias_str:10s} : {name_str}")
+            if self.metal_device is not None:
+                alias_str = f'"{self.metal_device.alias}"'
+                greeting.append(f'     {alias_str:10s} : "{self.metal_device.name}" (experimental)')
             for cuda_device in self.cuda_devices:
                 alias_str = f'"{cuda_device.alias}"'
                 if cuda_device.is_primary:
@@ -11407,6 +11576,44 @@ def _build_cpu_args_structs(kernel, hooks, params, adjoint):
     return args, adj_args
 
 
+def _launch_metal(kernel, hooks, params, bounds, device):
+    """Run a kernel on the Metal device and wait for it to finish.
+
+    The arguments are packed like those of a CPU launch. Array arguments carry host
+    addresses, so the launch is told where they are to replace them with GPU addresses.
+    """
+    if bounds.size > 0xFFFFFFFF:
+        raise RuntimeError(
+            f"Error launching kernel '{kernel.key}': dim.size={bounds.size} exceeds the limit of "
+            f"2**32 - 1 threads on device '{device}'"
+        )
+
+    args, _ = _build_cpu_args_structs(kernel, hooks, params, False)
+
+    args_type = type(args)
+    pointer_offsets = getattr(args_type, "_wp_pointer_offsets", None)
+    if pointer_offsets is None:
+        offsets = []
+        for name, ctype in args_type._fields_:
+            if ctype is array_t:
+                offset = getattr(args_type, name).offset
+                offsets += [offset + array_t.data.offset, offset + array_t.grad.offset]
+        pointer_offsets = (ctypes.c_int * len(offsets))(*offsets)
+        args_type._wp_pointer_offsets = pointer_offsets
+
+    if not runtime.core.wp_metal_launch_kernel(
+        hooks.forward,
+        bounds.size,
+        ctypes.byref(bounds),
+        ctypes.sizeof(bounds),
+        ctypes.byref(args),
+        ctypes.sizeof(args),
+        pointer_offsets,
+        len(pointer_offsets),
+    ):
+        raise RuntimeError(f"Error launching kernel '{kernel.key}' on device '{device}': {runtime.get_error_string()}")
+
+
 # invoke a CPU kernel by passing the parameters as a ctypes structure
 def invoke(kernel, hooks, params: Sequence[Any], adjoint: bool):
     # Build cache key from parameter types
@@ -12226,7 +12433,7 @@ def launch(
         if not module_exec:
             return
 
-        if not kernel.grid_stride and not device.is_cpu:
+        if not kernel.grid_stride and device.is_cuda:
             if max_blocks > 0:
                 raise RuntimeError(
                     f"Kernel '{kernel.key}' was launched with max_blocks={max_blocks}, but it was compiled "
@@ -12314,6 +12521,18 @@ def launch(
                 adjoint=adjoint,
                 module_exec=module_exec,
             )
+
+        elif device.is_metal:
+            if adjoint:
+                raise RuntimeError(
+                    f"Error launching kernel '{kernel.key}': backward (adjoint) launches are not supported "
+                    f"on device '{device}'"
+                )
+            if record_cmd:
+                raise RuntimeError(
+                    f"Error launching kernel '{kernel.key}': record_cmd is not supported on device '{device}'"
+                )
+            _launch_metal(kernel, hooks, params, bounds, device)
 
         # run kernel
         elif device.is_cpu:
@@ -13769,6 +13988,9 @@ def capture_begin(
     # Reject nested captures
     if runtime._apic_capture is not None:
         raise RuntimeError("Graph capture already in progress")
+
+    if device.is_metal:
+        raise RuntimeError(f"Graph capture is not supported on device '{device}'")
 
     # ---- CPU capture path ----
     if device.is_cpu:
@@ -15540,7 +15762,8 @@ def copy(
     # Copying between different devices requires contiguous arrays.  If the arrays
     # are not contiguous, we must use temporary staging buffers for the transfer.
     # TODO: We can skip the staging if device access is enabled.
-    if src.device != dest.device:
+    # The CPU and Metal devices share host memory, so copies between them need no staging.
+    if src.device != dest.device and (src.device.is_cuda or dest.device.is_cuda):
         # If the source is not contiguous, make a contiguous copy on the source device.
         if not src.is_contiguous:
             # FIXME: We can't use a temporary CPU allocation during graph capture,

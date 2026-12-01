@@ -6633,6 +6633,7 @@ class Bvh:
         warp._src.context._raise_if_cpu_capturing(lowers.device, "wp.Bvh()")
 
         self.device = lowers.device
+        warp._src.context._check_native_object_support(self.device, "wp.Bvh")
         self.lowers = lowers
         self.uppers = uppers
         self.groups = groups
@@ -6885,6 +6886,7 @@ class Mesh:
                 raise RuntimeError("groups must have the same length as indices / 3")
 
         self.device = points.device
+        warp._src.context._check_native_object_support(self.device, "wp.Mesh")
         self._points = points
         self._velocities = velocities
         self.indices = indices
@@ -7170,6 +7172,7 @@ class Volume:
         if data is None:
             return
         self.device = data.device
+        warp._src.context._check_native_object_support(self.device, "wp.Volume")
 
         owner = False
         if self.device.is_cpu:
@@ -8144,6 +8147,7 @@ class Volume:
 
         """
         device = warp.get_device(device)
+        warp._src.context._check_native_object_support(device, "wp.Volume")
 
         if not _is_contiguous_vec_like_array(tile_points, vec_length=3, scalar_types=(float32, int32)):
             raise RuntimeError(
@@ -8362,6 +8366,7 @@ class Volume:
             NotImplementedError: If a non-rebuildable volume is allocated during CPU graph capture.
         """
         device = warp.get_device(device)
+        warp._src.context._check_native_object_support(device, "wp.Volume")
 
         if not _is_contiguous_vec_like_array(voxel_points, vec_length=3, scalar_types=(float32, int32)):
             raise RuntimeError(
@@ -8826,6 +8831,7 @@ class HashGrid:
 
         self.runtime = warp._src.context.runtime
         self.device = self.runtime.get_device(device)
+        warp._src.context._check_native_object_support(self.device, "wp.HashGrid")
         try:
             self._dim_x = operator.index(dim_x)
             self._dim_y = operator.index(dim_y)

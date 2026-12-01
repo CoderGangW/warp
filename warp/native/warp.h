@@ -1022,4 +1022,27 @@ WP_API size_t wp_alloc_tracker_get_total_alloc_count();
 WP_API size_t wp_alloc_tracker_get_total_alloc_bytes();
 WP_API int wp_alloc_tracker_get_live_count();
 
+// Metal (Apple GPU) backend, implemented in metal.mm. Builds without it get the stubs in warp.cpp.
+// Returns the handle that identifies the Metal device, or null where Metal cannot be used.
+WP_API void* wp_metal_get_context();
+WP_API const char* wp_metal_device_name();
+// Returns the host address of a shared buffer, which the GPU addresses through the same memory.
+WP_API void* wp_metal_alloc(size_t s);
+WP_API void wp_metal_free(void* ptr);
+WP_API void* wp_metal_load_module(const char* source_path, int fast_math);
+WP_API void wp_metal_unload_module(void* module);
+// The returned kernel is owned by the module and released with it.
+WP_API void* wp_metal_get_kernel(void* module, const char* name);
+// pointer_offsets lists the byte offsets in args of the host pointers to translate to GPU addresses.
+WP_API bool wp_metal_launch_kernel(
+    void* kernel,
+    size_t dim,
+    const void* bounds,
+    size_t bounds_size,
+    const void* args,
+    size_t args_size,
+    const int* pointer_offsets,
+    int pointer_count
+);
+
 }  // extern "C"

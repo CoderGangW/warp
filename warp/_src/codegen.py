@@ -14,6 +14,7 @@ import inspect
 import itertools
 import linecache
 import math
+import os
 import re
 import textwrap
 import threading
@@ -7779,6 +7780,19 @@ cuda_module_header = """
 
 """
 
+
+@functools.cache
+def metal_module_header() -> str:
+    """Return the Metal Shading Language runtime, which is prepended to every generated Metal module.
+
+    The Metal runtime compiler takes a single source string and has no include path, so the
+    module carries the runtime instead of including it.
+    """
+    native_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "native")
+    with open(os.path.join(native_dir, "metal_builtin.h"), encoding="utf-8") as header:
+        return header.read()
+
+
 struct_template = """
 struct {name}
 {{
@@ -8010,6 +8024,89 @@ cuda_external_constant_params_kernel_template_forward = """
 {constant_params_alias}{forward_body}{line_directive}}}
 
 """
+
+
+# Each GPU thread runs the kernel body once. The launch binds the bounds and the packed
+# arguments, whose array addresses it has already translated to GPU addresses.
+metal_kernel_template_forward = """
+
+kernel void {name}_metal_kernel_forward(
+    constant wp::launch_bounds_t<{launch_ndim}>* _wp_dim [[buffer(0)]],
+    constant wp_args_{name}* _wp_args [[buffer(1)]],
+    uint _wp_thread [[thread_position_in_grid]])
+{{
+    const wp::launch_bounds_t<{launch_ndim}> dim = *_wp_dim;
+    const size_t _idx = _wp_thread;
+
+{forward_body}}}
+
+"""
+
+
+# Reasons shown for the unsupported names that users are most likely to hit.
+_METAL_UNSUPPORTED_HINTS = {
+    "float64": "Metal has no double-precision type, use wp.float32",
+    "float16": "half-precision support is not implemented",
+    "vec_t": "vector types are not implemented",
+    "mat_t": "matrix types are not implemented",
+    "quat_t": "quaternion types are not implemented",
+}
+
+
+@functools.cache
+def _metal_supported_names() -> frozenset[str]:
+    """Return the identifiers in the Metal runtime header, ignoring its comments."""
+    return frozenset(re.findall(r"\w+", re.sub(r"//.*", "", metal_module_header())))
+
+
+def metal_check_support(source: str, owner: str) -> None:
+    """Raise if generated code uses a ``wp::`` name that the Metal runtime header does not provide.
+
+    This reports an unsupported type or builtin by name, where the Metal compiler would only
+    report an unknown identifier in generated code.
+    """
+    unsupported = sorted(set(re.findall(r"\bwp::(\w+)", source)) - _metal_supported_names())
+    if unsupported:
+        names = ", ".join(
+            f"{name} ({_METAL_UNSUPPORTED_HINTS[name]})" if name in _METAL_UNSUPPORTED_HINTS else name
+            for name in unsupported
+        )
+        raise WarpCodegenError(f"The Metal device does not support these types or builtins used by {owner}: {names}")
+
+
+def metal_kernel_forward_name(kernel, name=None):
+    if name is None:
+        name = kernel.get_mangled_name()
+    return f"{name}_metal_kernel_forward"
+
+
+def metal_structured_loops(lines: list[str]) -> list[str]:
+    """Rewrite the goto-based loops of a forward body as structured loops.
+
+    Metal Shading Language has no ``goto``. A loop is emitted as ``start_L:; ... goto start_L;
+    end_L:;``, in which ``goto end_L`` leaves the loop and any ``goto start_L`` before the last
+    one starts the next iteration.
+    """
+    back_edges = {}
+    for index, line in enumerate(lines):
+        if match := re.fullmatch(r"\s*goto start_(\w+);\s*", line):
+            back_edges[match[1]] = index  # the last jump to a label closes its loop
+
+    rewrites = (
+        (r"^(\s*)start_\w+:;", r"\1for (;;) {"),
+        (r"^(\s*)end_\w+:;", r"\1}"),
+        (r"\bgoto start_\w+;", "continue;"),
+        (r"\bgoto end_\w+;", "break;"),
+    )
+    structured = []
+    for index, line in enumerate(lines):
+        if index in back_edges.values():
+            continue
+        structured_line = line
+        for pattern, replacement in rewrites:
+            structured_line = re.sub(pattern, replacement, structured_line)
+        structured.append(structured_line)
+    return structured
 
 
 def cuda_kernel_forward_name(kernel, name=None):
@@ -8541,7 +8638,7 @@ def codegen_struct(struct, device="cpu", indent_size=4, include_tile_helpers=Fal
 
 
 def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=False):
-    if device == "cpu":
+    if device in ("cpu", "metal"):
         indent = 4
     elif device == "cuda":
         if func_type == "kernel":
@@ -8556,7 +8653,7 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
     lines = []
 
     # argument vars
-    if device == "cpu" and func_type == "kernel":
+    if device in ("cpu", "metal") and func_type == "kernel":
         lines += ["//---------\n"]
         lines += ["// argument vars\n"]
 
@@ -8575,7 +8672,12 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
         elif isinstance(var.type, fixedarray):
             lines += [f"{var.ctype()} {var.emit()}{{wp::no_init_t{{}}}};\n"]
         elif var.constant is None:
-            lines += [f"{var.ctype()} {var.emit()};\n"]
+            # Metal needs an address space on every pointer: array elements are in device memory,
+            # and other references point at locals of the calling thread.
+            address_space = ""
+            if device == "metal" and is_reference(var.type):
+                address_space = "device " if var.element_source is not None else "thread "
+            lines += [f"{address_space}{var.ctype()} {var.emit()};\n"]
         else:
             lines += [f"const {var.ctype()} {var.emit()} = {constant_str(var.constant)};\n"]
 
@@ -8586,7 +8688,11 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
     lines += ["//---------\n"]
     lines += ["// forward\n"]
 
-    for f in adj.blocks[0].body_forward:
+    body_forward = adj.blocks[0].body_forward
+    if device == "metal":
+        body_forward = metal_structured_loops(body_forward)
+
+    for f in body_forward:
         if grid_stride and func_type == "kernel" and device == "cuda" and f.lstrip().startswith("return;"):
             lines += [f.replace("return;", "continue;") + "\n"]
         else:
@@ -8769,8 +8875,10 @@ def codegen_func(
     forward_args.extend(det_args)
     reverse_args.extend(det_args)
     if has_multiple_outputs:
+        # Metal needs an address space on references, and outputs refer to locals of the caller.
+        address_space = "thread " if device == "metal" else ""
         for i, arg in enumerate(adj.return_var):
-            forward_args.append(arg.ctype() + " & ret_" + str(i))
+            forward_args.append(address_space + arg.ctype() + " & ret_" + str(i))
             reverse_args.append(arg.ctype() + " & ret_" + str(i))
 
     # reverse args
@@ -8811,7 +8919,7 @@ def codegen_func(
     if template_params:
         template_prefix = "template<" + ", ".join(f"typename {t}" for t in template_params) + ">\n"
 
-    if device == "cpu":
+    if device in ("cpu", "metal"):
         forward_template = cpu_forward_function_template
         reverse_template = cpu_reverse_function_template
     elif device == "cuda":
@@ -8998,7 +9106,7 @@ def codegen_kernel(kernel, device, options):
     adj = kernel.adj
 
     args_struct = ""
-    if device == "cpu":
+    if device in ("cpu", "metal"):
         args_struct = f"struct wp_args_{kernel.get_mangled_name()} {{\n"
         # Field names use the emitted var_ names so that argument names that are
         # C++ keywords or macros, such as `new` or `NAN`, stay valid.
@@ -9063,6 +9171,10 @@ def codegen_kernel(kernel, device, options):
         else:
             template_forward = cuda_kernel_template_forward
             template_backward = cuda_kernel_template_backward
+    elif device == "metal":
+        # Metal kernels have no backward entry point: reverse-mode code relies on goto.
+        template_forward = metal_kernel_template_forward
+        template_backward = ""
     else:
         raise ValueError(f"Device {device} is not supported")
 
@@ -9207,7 +9319,7 @@ def codegen_kernel(kernel, device, options):
     )
     template += template_forward
 
-    if options["enable_backward"] and not is_external_constant_params_entry:
+    if options["enable_backward"] and not is_external_constant_params_entry and device != "metal":
         # build reverse signature
         reverse_args = [f"wp::launch_bounds_t<{adj.kernel_dim}> dim"]
         if device == "cpu":

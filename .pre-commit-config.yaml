@@ -57,3 +57,5 @@ repos:
       - id: clang-format
         types_or: [c++, c, cuda]
         files: ^warp/
+        # .clang-format has no Objective-C section
+        exclude: \.mm$
