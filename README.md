@@ -1,3 +1,10 @@
+> [!NOTE]
+> **Unofficial fork.** This branch adds an experimental Apple Metal backend to
+> [NVIDIA Warp](https://github.com/NVIDIA/warp), so that kernels can run on Apple Silicon GPUs.
+> It is not affiliated with or endorsed by NVIDIA. The changes from upstream are described in
+> [design/metal-backend.md](design/metal-backend.md), and the code remains under the
+> [Apache License 2.0](LICENSE.md).
+
 [![PyPI version](https://badge.fury.io/py/warp-lang.svg)](https://badge.fury.io/py/warp-lang)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/license/Apache-2.0)
 ![GitHub commit activity](https://img.shields.io/github/commit-activity/m/NVIDIA/warp?link=https%3A%2F%2Fgithub.com%2FNVIDIA%2Fwarp%2Fcommits%2Fmain)
