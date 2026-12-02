@@ -13,22 +13,27 @@
 #include <metal_stdlib>
 
 // The Metal front end compiles this source to an intermediate form, and the GPU compiler turns
-// that into machine code when a pipeline is created. The front end neither unrolls loops nor
-// inlines large functions, and the GPU compiler has been seen to miscompile both cases. The
-// definitions below keep generated code away from them; design/metal-backend.md has the details.
+// that into machine code when a pipeline is created. The GPU compiler mishandles thread-local
+// arrays in several ways, all of them silent. The definitions below, and limits that code
+// generation enforces, keep generated code away from the cases that were found.
+// design/metal-backend.md has the details.
 //
-// When the GPU compiler unrolls a loop nest in which a later iteration reads what an earlier
-// one stored in a thread-local array, as a factorization or a triangular solve does, the array
-// can be left with stale elements. Loops that read back what they stored, which are the loops
-// over tile elements and the sweeps of eig3(), therefore carry a pragma that keeps them loops.
-// WP_NO_UNROLL is the same pragma for the loops of generated code and of macros, where a pragma
-// line cannot go.
+// Stores are lost when it unrolls a loop nest in which a later iteration reads what an earlier
+// one stored, as a factorization or a triangular solve does. Loops that read back what they
+// stored, which are the loops over tile elements and the sweeps of eig3(), therefore carry a
+// pragma that keeps them loops. WP_NO_UNROLL is the same pragma for the loops of generated code
+// and of macros, where a pragma line cannot go.
 //
-// Kernels that pass matrices as large as 7x7 by value to functions the front end left out of
-// line have computed wrong results. The functions of this file are therefore always inlined,
-// through the pragma below, and code generation does the same for the generated functions that
-// take or return a large vector or matrix. WP_NOINLINE expands to nothing so that a hint to
-// keep a function out of line cannot conflict with that.
+// A function that is not inlined sees stale contents of an array that its caller wrote in a
+// loop, when the array reaches it by reference or as a by-value argument too large for
+// registers. The functions of this file are therefore always inlined, through the pragma below,
+// and code generation does the same for the generated functions that take or return a value of
+// many components. WP_NOINLINE expands to nothing so that a hint to keep a function out of line
+// cannot conflict with that.
+//
+// Reads with a constant index miss what a loop stored in an array of more than 32 elements, so
+// code generation rejects vectors and matrices of that size. Tiles are larger, and are accessed
+// through the loops of this file.
 #define WP_NO_UNROLL _Pragma("clang loop unroll(disable)")
 #define WP_NOINLINE
 #define WP_FORCEINLINE inline __attribute__((always_inline))

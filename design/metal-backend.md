@@ -195,9 +195,14 @@ kernels that call it are left out.
 Metal compiles a kernel twice. The front end turns the source into an intermediate form when
 the library is created, and the GPU compiler turns that into machine code when a pipeline is
 created. The front end does little optimization: it neither unrolls loops nor inlines large
-functions. On the Apple M3 Max under macOS 27.3 the GPU compiler miscompiles both cases, and
-the wrong results are silent. That the front end is not at fault was checked by running its
-output for the failing kernels on the CPU, where it computes the right values.
+functions. On the Apple M3 Max under macOS 27.3 the GPU compiler mishandles thread-local arrays
+in the ways listed below. The wrong results are silent. That the front end is not at fault was
+checked by running its output for the failing kernels on the CPU, where it computes the right
+values. Each defect was reduced to a Metal program that does not involve Warp.
+
+The defects look like one cause seen from several sides: a thread-local array seems to have two
+representations, one that loops use and one that code with constant indices or a callee uses,
+and the compiler does not keep them consistent.
 
 **Unrolled loop nests lose stores.** When the GPU compiler unrolls a loop nest in which a
 later iteration reads what an earlier one stored in a thread-local array, the values read
@@ -222,36 +227,76 @@ kernel void probe(const device float* a [[buffer(0)]], device float* out [[buffe
 It is right for larger `N`, which the compiler does not unroll, when `N` is known only at run
 time, when the array is in device memory, and with `#pragma clang loop unroll(disable)` on the
 outer loop. The Cholesky factorization of a tile has this shape, and it lost a column of the
-factor at those sizes. The loops over tile elements in `metal_builtin.h` therefore carry that
-pragma, and so do all loops of generated code, through the `WP_NO_UNROLL` macro.
+factor at those sizes.
 
-Among the vector and matrix functions only the Jacobi sweeps of `wp.eig3()` read back what
-they stored, and they are marked too. The other loops write a result that they do not read
-back, so the pattern does not occur in them, and unrolling is what turns loops that short into
-straight-line code.
+**Functions that are not inlined see stale arrays.** A function that the front end left out of
+line reads the initial contents of an array that its caller filled in a loop. Here the caller's
+sum is right and the callee's is 0, for every `K` from 2:
 
-**Out-of-line calls with large arguments.** A kernel that chains several products of 7x7
-matrices computes wrong values when the front end leaves the matrix functions out of line,
-whether they are the header's functions or user functions that wrap them. The matrices travel
-to those functions by value. The same kernel is right for 6x6 matrices and when the functions
-are inlined.
+```cpp
+struct block { float c[K]; };
 
-The trigger was narrowed down but not found. A single call and short chains are right at
-every size. Functions with small arguments are right out of line, also when they return a
-large matrix and when their caller holds many large matrices. Vectors of 100 components and
-matrices that are only combined element by element pass by value intact. A large matrix
-argument is therefore necessary but not sufficient.
+__attribute__((noinline)) float sum(const thread block& x)
+{
+    float s = 0.0f;
+    for (uint i = 0; i < K; ++i) s += x.c[i];
+    return s;
+}
 
-The workaround removes the necessary condition. `#pragma clang attribute
-push(__attribute__((always_inline)), apply_to = function)` covers `metal_builtin.h`, and
-`ModuleBuilder._codegen_metal()` wraps in the same pragma each generated function that takes or
-returns a vector or matrix of more than 16 components, directly or inside a struct. The limit
-leaves a margin below the 49 components at which the defect appeared. `WP_NOINLINE` expands to
-nothing so that `@wp.func(inline=False)` cannot conflict with the pragma.
+kernel void probe(const device float* in [[buffer(0)]], device float* out [[buffer(1)]])
+{
+    const uint n = uint(in[K]);   // K, read at run time
+    block b = {};
+    for (uint i = 0; i < n; ++i) b.c[i] = in[i];
+    float in_caller = 0.0f;
+    for (uint i = 0; i < n; ++i) in_caller += b.c[i];
+    out[0] = in_caller;
+    out[1] = sum(b);
+}
+```
 
-Both workarounds avoid the conditions under which the defects were seen, not a known root
-cause, so `test_metal.py` keeps tests that fail without them. Neither changes the step time of
-the MuJoCo Warp models measurably.
+It needs the caller's loop to stay a loop: a run-time trip count as above, a constant one that
+the compiler does not unroll, or one that carries the pragma. An array passed by value is
+affected once it no longer fits in registers, from 33 elements in this program and from 17 in
+others. A reference that the callee only writes through is not affected. This is what made
+chains of 7x7 matrix products wrong: their functions stayed out of line and took the matrices
+by value.
+
+**Reads with a constant index miss what a loop stored.** No call is needed for arrays of more
+than 32 elements. `b[0]` is 0 here, while a loop that sums `b` returns the right value:
+
+```cpp
+const uint n = uint(in[K]);   // K, read at run time
+float b[K] = {};
+for (uint i = 0; i < n; ++i) b[i] = in[i];
+out[0] = b[0];
+```
+
+In generated code the same showed for a local vector of 47 or more components that is filled
+in a run-time loop and then stored into an array.
+
+**The compiler service crashes** for one chain of out-of-line 6x6 matrix functions.
+
+The backend keeps generated code away from these cases:
+
+- Loops that read back what they stored carry `#pragma clang loop unroll(disable)`: the loops
+  over tile elements and the sweeps of `wp.eig3()` in `metal_builtin.h`, and all loops of
+  generated code, through the `WP_NO_UNROLL` macro. The other loops of the vector and matrix
+  functions write a result that they do not read back, and unrolling is what turns loops that
+  short into straight-line code.
+- No function receives a thread-local array through memory. `#pragma clang attribute
+  push(__attribute__((always_inline)), apply_to = function)` covers `metal_builtin.h`, and
+  `ModuleBuilder._codegen_metal()` wraps in the same pragma each generated function that takes or
+  returns a tile, or a vector or matrix of more than 16 components, directly or inside a struct.
+  A struct of many small members is not affected: one with 24 three-component vectors arrives
+  intact by value however it was written. `WP_NOINLINE` expands to nothing so that
+  `@wp.func(inline=False)` cannot conflict with the pragma. Generated functions return several
+  values through references that they only write, which is not affected either.
+- Vectors and matrices of more than 32 components are rejected. Tiles are larger, and are read
+  and written through the loops of `metal_builtin.h`, whose trip counts are constant.
+
+These avoid the conditions under which the defects were seen, not a known root cause. Neither
+the loop pragma nor the inlining changes the step time of the MuJoCo Warp models measurably.
 
 ### References
 
@@ -308,10 +353,9 @@ already defines.
 first compiler defect, since it does not occur there. It needs a per-thread allocation that
 every tiled launch sizes and binds, where the loop pragma is one macro.
 
-**Inlining every generated function.** This removes out-of-line calls altogether and was the
-first form of the second workaround. The collision kernels of MuJoCo Warp call large functions
-from many places, and with all of them inlined the GPU compiler took up to fifteen minutes for
-a module.
+**Inlining every generated function.** This removes out-of-line calls altogether. The collision
+kernels of MuJoCo Warp call large functions from many places, and with all of them inlined the
+GPU compiler took up to fifteen minutes for a module.
 
 **Sharing the native headers with Metal.** `builtin.h` and the headers it includes were given
 to the Metal compiler to measure the gap. Under MSL 3.0 they produce about 8,000 errors, 5,000
@@ -329,6 +373,7 @@ module, and the error is raised when that kernel is launched.
 | `float64` | Code generation |
 | `float16`, `bfloat16` | Code generation |
 | Transform types | Code generation |
+| Vectors and matrices with more than 32 components | Code generation |
 | Reverse mode: `adjoint=True`, `wp.Tape.backward()` | `launch()` |
 | `wp.grad()` inside kernels | Code generation |
 | Tile operations outside `metal_builtin.h`, including `wp.tile_fft()`, `wp.tile_lu()`, the triangular solves, `wp.tile_sort()`, `wp.tile_view()`, and `wp.tile_assign()` | Code generation or Metal compiler |
@@ -369,10 +414,10 @@ views, argument blocks larger than the inline limit, tiles, native snippets, and
 class of unsupported feature. The unsupported kernels share a module with the others, which
 checks that they are left out alone. The class is skipped where no Metal device exists.
 
-Two tests guard the workarounds for the [GPU compiler defects](#gpu-compiler-defects): the
-Cholesky factorization and solve at tile sizes that the compiler unrolls, and a chain of 7x7
-matrix products, written once with operators and once with user functions. Each fails if its
-workaround is removed.
+The workarounds for the [GPU compiler defects](#gpu-compiler-defects) have tests of their own.
+The Cholesky factorization and solve run at tile sizes that the compiler unrolls, which fails
+without the loop pragma. A chain of matrix products runs once with operators and once through
+user functions that take the matrices by value, and a 7x7 matrix is checked to be rejected.
 
 The second stage was also checked against MuJoCo Warp by replaying every kernel launch of a CPU
 simulation step on the Metal device, with the inputs the CPU run produced, and comparing the
@@ -394,8 +439,8 @@ first and drift apart slowly.
   `wp.tile_view()`, `wp.tile_assign()`, and the in-place triangular solves.
 - **Compiler errors per kernel.** Step 2 of [Partial modules](#partial-modules) compiles the
   module once for every round of rejected kernels.
-- **GPU compiler defects.** Report them to Apple, and drop the workarounds once the systems
-  that the backend supports no longer have them.
+- **GPU compiler defects.** Drop the workarounds and the size limit once the systems that the
+  backend supports no longer have the defects.
 - **More of the tile library.** The remaining tile operations, and tiles of more dimensions.
 - **Allocation.** Sub-allocate small arrays from a heap, since each buffer takes at least a page.
 - **Reverse mode.** Needs structured replacements for the `goto` in replay and reverse code.

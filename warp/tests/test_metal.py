@@ -358,30 +358,30 @@ def tile_matmul_kernel(a: wp.array3d[float], b: wp.array3d[float], out: wp.array
     wp.tile_store(out[i], product)
 
 
-mat77 = wp.types.matrix((7, 7), float)
+mat55 = wp.types.matrix((5, 5), float)
 
 
 @wp.func
-def product77(x: mat77, y: mat77):
+def product55(x: mat55, y: mat55):
     return x * y
 
 
 @wp.func
-def transpose77(x: mat77):
+def transpose55(x: mat55):
     return wp.transpose(x)
 
 
 @wp.kernel
-def matrix_chain_kernel(a: wp.array[mat77], b: wp.array[mat77], out: wp.array[mat77], out_functions: wp.array[mat77]):
+def matrix_chain_kernel(a: wp.array[mat55], b: wp.array[mat55], out: wp.array[mat55], out_functions: wp.array[mat55]):
     i = wp.tid()
     p = a[i] * b[i]
     q = wp.transpose(p) + a[i] * 2.0 - b[i]
     out[i] = q * wp.transpose(a[i]) * p
 
-    # the same chain through user functions
-    p = product77(a[i], b[i])
-    q = transpose77(p) + a[i] * 2.0 - b[i]
-    out_functions[i] = product77(product77(q, transpose77(a[i])), p)
+    # the same chain through user functions, which take the matrices by value
+    p = product55(a[i], b[i])
+    q = transpose55(p) + a[i] * 2.0 - b[i]
+    out_functions[i] = product55(product55(q, transpose55(a[i])), p)
 
 
 @wp.func_native(snippet="return __builtin_ctzll((unsigned long long)x);")
@@ -395,7 +395,7 @@ def native_snippet_kernel(x: wp.array[wp.uint64], out: wp.array[int]):
     out[i] = block_total[wp.block_dim() - 1] + wp.block_dim()
 
 
-# Metal cannot run the next three kernels, which share their module with the kernels above.
+# Metal cannot run the next four kernels, which share their module with the kernels above.
 @wp.kernel
 def transform_kernel(x: wp.array[wp.transform]):
     i = wp.tid()
@@ -406,6 +406,15 @@ def transform_kernel(x: wp.array[wp.transform]):
 def float64_kernel(x: wp.array[wp.float64]):
     i = wp.tid()
     x[i] = x[i] * wp.float64(2.0)
+
+
+mat77 = wp.types.matrix((7, 7), float)
+
+
+@wp.kernel
+def large_matrix_kernel(x: wp.array[mat77]):
+    i = wp.tid()
+    x[i] = x[i] * 2.0
 
 
 @wp.kernel
@@ -864,19 +873,15 @@ class TestMetal(unittest.TestCase):
             with self.subTest(size=size):
                 check(size)
 
-    def test_large_matrix_chain(self):
-        """Functions that take large matrices are inlined, which keeps the by-value arguments intact.
-
-        The GPU compiler has produced wrong results for this kernel when the matrix functions
-        stayed out of line, see ``metal_builtin.h``.
-        """
+    def test_matrix_chain(self):
+        """Functions that take values of many components are inlined into their callers, see ``metal_builtin.h``."""
         rng = np.random.default_rng(42)
-        a = rng.standard_normal((16, 7, 7)).astype(np.float32)
-        b = rng.standard_normal((16, 7, 7)).astype(np.float32)
+        a = rng.standard_normal((16, 5, 5)).astype(np.float32)
+        b = rng.standard_normal((16, 5, 5)).astype(np.float32)
 
         def run(device):
-            outputs = [wp.zeros(16, dtype=mat77, device=device) for _ in range(2)]
-            inputs = [wp.array(a, dtype=mat77, device=device), wp.array(b, dtype=mat77, device=device)]
+            outputs = [wp.zeros(16, dtype=mat55, device=device) for _ in range(2)]
+            inputs = [wp.array(a, dtype=mat55, device=device), wp.array(b, dtype=mat55, device=device)]
             wp.launch(matrix_chain_kernel, dim=16, inputs=inputs, outputs=outputs, device=device)
             return [output.numpy() for output in outputs]
 
@@ -978,6 +983,12 @@ class TestMetal(unittest.TestCase):
         x = wp.zeros(4, dtype=wp.float64, device="metal")
         with self.assertRaisesRegex(RuntimeError, "float64 .*no double-precision type"):
             wp.launch(float64_kernel, dim=4, inputs=[x], device="metal")
+
+    def test_unsupported_large_matrix(self):
+        """The GPU compiler mishandles thread-local arrays above a size, so larger vectors and matrices are rejected."""
+        x = wp.zeros(4, dtype=mat77, device="metal")
+        with self.assertRaisesRegex(RuntimeError, "uses a vector or matrix with more than 32 components"):
+            wp.launch(large_matrix_kernel, dim=4, inputs=[x], device="metal")
 
     def test_unsupported_kernel_in_shared_module(self):
         """A kernel that Metal cannot run fails alone: the other kernels of its module still launch."""

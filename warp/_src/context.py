@@ -3898,7 +3898,9 @@ class ModuleBuilder:
         """
         codegen = warp._src.codegen
 
-        def static_reason(unit_source):
+        def static_reason(unit_source, adj):
+            if any(_metal_largest_value(var.type) > _METAL_MAX_COMPONENTS for var in [*adj.args, *adj.variables]):
+                return f"uses a vector or matrix with more than {_METAL_MAX_COMPONENTS} components"
             if names := codegen.metal_unsupported_names(unit_source):
                 return f"uses {names}"
             if "[&]" in unit_source:
@@ -3931,7 +3933,7 @@ class ModuleBuilder:
                     replay_snippet=None,
                     forward_only=True,
                 )
-                reason = static_reason(func_source)
+                reason = static_reason(func_source, func.adj)
             else:
                 func_source = codegen.codegen_func(
                     func.adj,
@@ -3941,9 +3943,11 @@ class ModuleBuilder:
                     forward_only=True,
                     inline_hint=func.inline_hint,
                 )
-                reason = static_reason(func_source)
+                reason = static_reason(func_source, func.adj)
             passed = [arg.type for arg in func.adj.args] + [var.type for var in func.adj.return_var or ()]
-            if func_source and any(_metal_is_large_value(t) for t in passed):
+            if func_source and any(
+                warp._src.types.is_tile(t) or _metal_largest_value(t) > _METAL_INLINE_COMPONENTS for t in passed
+            ):
                 func_source = _METAL_INLINE_BEGIN + func_source + _METAL_INLINE_END
             functions.append([func.native_func, func.key, func_source, reason])
 
@@ -3954,7 +3958,7 @@ class ModuleBuilder:
                 reason = "uses deterministic mode"
             else:
                 kernel_source = codegen.codegen_kernel(kernel, device="metal", options=self.options)
-                reason = static_reason(kernel_source)
+                reason = static_reason(kernel_source, kernel.adj)
             kernels.append([kernel.get_mangled_name(), kernel.key, kernel_source, reason])
 
         prefix = codegen.metal_module_header() + codegen.codegen_cast_macros + structs
@@ -4174,21 +4178,25 @@ class ModuleBuilder:
 # Starts the first line of a generated Metal source, which lists the kernels left out of it.
 _METAL_UNSUPPORTED_PREFIX = "// kernels that Metal cannot run: "
 
-# A generated function that takes or returns a large vector or matrix is inlined into its callers,
-# like the functions of the runtime header, where metal_builtin.h explains why. Inlining every
-# function would make the kernels of large modules too big to compile in reasonable time.
+# A generated function is inlined into its callers, like the functions of the runtime header, if
+# it takes or returns a vector or matrix of more components than this, or a tile. metal_builtin.h
+# explains why. Inlining every function would make the kernels of large modules too big to
+# compile in reasonable time.
 _METAL_INLINE_BEGIN = "#pragma clang attribute push(__attribute__((always_inline)), apply_to = function)\n"
 _METAL_INLINE_END = "#pragma clang attribute pop\n"
 _METAL_INLINE_COMPONENTS = 16
 
+# Vectors and matrices of more components than this are rejected, see metal_builtin.h.
+_METAL_MAX_COMPONENTS = 32
 
-def _metal_is_large_value(t) -> bool:
-    """Return whether ``t`` is, or as a struct holds, a vector or matrix that Metal must not pass out of line."""
+
+def _metal_largest_value(t) -> int:
+    """Return the component count of the largest vector or matrix that ``t`` is, or holds as a struct."""
     if warp._src.types.type_is_composite(t):
-        return t._length_ > _METAL_INLINE_COMPONENTS
+        return t._length_
     if warp._src.types.type_is_struct(t):
-        return any(_metal_is_large_value(var.type) for var in t.vars.values())
-    return False
+        return max((_metal_largest_value(var.type) for var in t.vars.values()), default=0)
+    return 0
 
 
 def _metal_compile_diagnostics(source: str, fast_math: bool) -> str | None:
