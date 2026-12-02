@@ -360,6 +360,15 @@ def tile_matmul_kernel(a: wp.array3d[float], b: wp.array3d[float], out: wp.array
 
 
 @wp.kernel
+def tile_matmul_loop_kernel(a: wp.array3d[float], count: int, out: wp.array3d[float]):
+    # one block multiplies the tiles in turn, so each product goes into the tile that held the one before
+    for k in range(count):
+        ta = wp.tile_load(a[k], shape=(TILE, 4), storage="shared")
+        product = wp.tile_matmul(ta, wp.tile_transpose(ta))
+        wp.tile_store(out[k], product)
+
+
+@wp.kernel
 def tile_sort_kernel(
     keys: wp.array2d[float], values: wp.array2d[int], sorted_keys: wp.array2d[float], sorted_values: wp.array2d[int]
 ):
@@ -988,6 +997,19 @@ class TestMetal(unittest.TestCase):
         cpu, metal = run_on_cpu_and_metal(run)
         np.testing.assert_array_equal(metal, cpu)
         np.testing.assert_array_equal(metal, a @ b.transpose(0, 2, 1))
+
+        # A product replaces what its tile held, here the values that are not numbers of the product before.
+        a[0] = np.nan
+
+        def run_loop(device):
+            out = wp.zeros((count, TILE, TILE), dtype=float, device=device)
+            inputs = [wp.array(a, dtype=float, device=device), count]
+            wp.launch_tiled(tile_matmul_loop_kernel, dim=[1], inputs=inputs, outputs=[out], block_dim=32, device=device)
+            return out.numpy()
+
+        cpu, metal = run_on_cpu_and_metal(run_loop)
+        np.testing.assert_array_equal(metal, cpu)
+        np.testing.assert_array_equal(metal[1:], a[1:] @ a[1:].transpose(0, 2, 1))
 
     def test_tile_sort(self):
         rng = np.random.default_rng(42)

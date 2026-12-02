@@ -1997,7 +1997,9 @@ inline TileC tile_matmul(
 #pragma clang loop unroll(disable)
             for (int k = 0; k < inner; ++k)
                 sum += tile_get(A, i * inner + k) * tile_get(B, k * cols + j);
-            tile_set(C, i * cols + j, T(alpha) * sum + T(beta) * tile_get(C, i * cols + j));
+            // As in BLAS, C is not read when beta is zero, so what a new tile holds cannot reach the result.
+            const int index = i * cols + j;
+            tile_set(C, index, T(beta) == T(0) ? T(alpha) * sum : T(alpha) * sum + T(beta) * tile_get(C, index));
         }
     return C;
 }
