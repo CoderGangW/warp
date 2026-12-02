@@ -8262,6 +8262,45 @@ def metal_cooperative_tile_call(line: str, tiles: Collection[str], reduced: Coll
     return f"{indentation}{call}" if target is None or assigns_tile else f"{indentation}{target} = {call}"
 
 
+# The tile functions for blocks of several threads in which a thread reads and stores only its own elements
+# of the tiles that it is given. A function that is missing here keeps its tiles in the memory of the block.
+_METAL_THREAD_TILE_FUNCTIONS = frozenset(
+    {
+        "tile",
+        "tile_add_inplace",
+        "tile_arange",
+        "tile_binary_map",
+        "tile_load",
+        "tile_load_indexed",
+        "tile_map",
+        "tile_mul",
+        "tile_ones",
+        "tile_reduce",
+        "tile_store",
+        "tile_unary_map",
+        "tile_zeros",
+    }
+)
+
+
+def metal_thread_tiles(adj) -> set[str]:
+    """Return the names of the shared tiles of a kernel that its threads keep instead of their block.
+
+    The more threadgroup memory a kernel declares, the fewer of its blocks the GPU runs at a time. A tile
+    in shared storage, such as the indices of ``wp.tile_load_indexed()``, which Warp always places there,
+    therefore stays out of that memory if every statement that uses it is a tile function in which a thread
+    reads and stores only its own elements. Each thread then keeps its elements, as for a register tile.
+    """
+    tiles = {
+        var.emit() for var in adj.variables if is_tile(var.type) and var.type.storage == "shared" and var.type.owner
+    }
+    for line in "\n".join(adj.blocks[0].body_forward).split("\n"):
+        match = _METAL_TILE_STATEMENT.match(line)
+        if match is None or match.group(3) not in _METAL_THREAD_TILE_FUNCTIONS:
+            tiles.difference_update(re.findall(r"\bvar_\w+", line))
+    return tiles
+
+
 @functools.cache
 def _metal_cooperative_tile_functions() -> frozenset[str]:
     """Return the names of the tile functions that ``metal_builtin.h`` has for blocks of several threads."""
@@ -8274,9 +8313,9 @@ def metal_kernel_cooperates(adj, max_threadgroup_bytes: int) -> builtins.bool:
     """Return whether the threads of a block can cooperate on the tiles of a kernel on a Metal device.
 
     They can if the kernel has tiles, the tile functions that it calls have a version for blocks of several
-    threads, its shared tiles and the parts of its reductions fit in the memory of a threadgroup, and no
-    function that it calls takes, returns, or creates a tile, because only a kernel function can declare
-    threadgroup memory and receives the lane. A kernel that passes this check can still fail to compile
+    threads, the shared tiles that its threads do not keep and the parts of its reductions fit in the memory
+    of a threadgroup, and no function that it calls takes, returns, or creates a tile, because only a kernel
+    function can declare threadgroup memory and receives the lane. A kernel that passes this check can still fail to compile
     for such blocks, for example because a function takes a shared tile where the kernel has a register
     tile.
 
@@ -8302,7 +8341,9 @@ def metal_kernel_cooperates(adj, max_threadgroup_bytes: int) -> builtins.bool:
             return False
 
     part_bytes = sum(type_size_in_bytes(variables[tile].type.dtype) for tile in reduced)
-    if adj.get_own_required_shared() + part_bytes * adj.builder_options["block_dim"] > max_threadgroup_bytes:
+    shared_bytes = adj.get_own_required_shared()
+    shared_bytes -= sum(variables[tile].type.size_in_bytes() for tile in metal_thread_tiles(adj))
+    if shared_bytes + part_bytes * adj.builder_options["block_dim"] > max_threadgroup_bytes:
         return False
 
     for function in adj.called_user_functions:
@@ -8916,12 +8957,17 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
 
     address_spaces = metal_reference_address_spaces(adj) if device == "metal" else {}
     reduced = metal_reduced_tiles(adj) if metal_cooperative else ()
+    thread_tiles = metal_thread_tiles(adj) if metal_cooperative else ()
 
     for var in adj.variables:
         if var.emit() in reduced:
             # Where each thread of a block leaves its part of the reduction for the others.
             lines += [metal_threadgroup_storage(var.type.dtype, f"{var.emit()}_parts", "WP_TILE_BLOCK_DIM") + "\n"]
-        if is_tile(var.type) and metal_cooperative and var.type.storage == "shared" and var.type.owner:
+        if var.emit() in thread_tiles:
+            # Each thread keeps its own elements of the tile, which is how a register tile is laid out.
+            kept = tile(dtype=var.type.dtype, shape=var.type.shape)
+            lines += [f"{kept.ctype()} {var.emit()} = {kept.cinit()};\n"]
+        elif is_tile(var.type) and metal_cooperative and var.type.storage == "shared" and var.type.owner:
             # The threads of a block share the tile, whose storage only the kernel function can declare.
             storage = metal_threadgroup_storage(var.type.dtype, f"{var.emit()}_data", var.type.size)
             lines += [f"{storage} {var.ctype()} {var.emit()} = {var.ctype()}({var.emit()}_data);\n"]

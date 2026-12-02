@@ -392,15 +392,20 @@ def tile_sort_kernel(
     blocks[i] = wp.block_dim()
 
 
-@wp.kernel
-def tile_gather_kernel(
-    values: wp.array2d[float], indices: wp.array[int], out: wp.array3d[float], blocks: wp.array[int]
-):
-    i = wp.tid()
-    index_tile = wp.tile_load(indices, shape=(TILE_AREA,), storage="shared")
-    picked = wp.tile_load_indexed(values[i], index_tile, shape=(TILE_AREA,), storage="shared")
-    wp.tile_store(out[i], wp.tile_reshape(picked, (TILE, TILE)))
-    blocks[i] = wp.block_dim()
+def create_tile_gather_kernel(size: int):
+    rows = size // TILE
+
+    @wp.kernel(module="unique")
+    def tile_gather_kernel(
+        values: wp.array2d[float], indices: wp.array[int], out: wp.array3d[float], blocks: wp.array[int]
+    ):
+        i = wp.tid()
+        index_tile = wp.tile_load(indices, shape=(size,), storage="shared")
+        picked = wp.tile_load_indexed(values[i], index_tile, shape=(size,), storage="shared")
+        wp.tile_store(out[i], wp.tile_reshape(picked, (rows, TILE)))
+        blocks[i] = wp.block_dim()
+
+    return tile_gather_kernel
 
 
 @wp.kernel
@@ -436,9 +441,12 @@ LARGE_TILE = 96
 
 
 @wp.kernel
-def tile_large_kernel(a: wp.array3d[float], out: wp.array3d[float]):
+def tile_large_kernel(a: wp.array3d[float], out: wp.array3d[float], blocks: wp.array[int]):
     i = wp.tid()
-    wp.tile_store(out[i], wp.tile_load(a[i], shape=(LARGE_TILE, LARGE_TILE), storage="shared"))
+    tile = wp.tile_load(a[i], shape=(LARGE_TILE, LARGE_TILE), storage="shared")
+    # A thread stores elements of the transpose that other threads loaded, so the block has to share the tile.
+    wp.tile_store(out[i], wp.tile_transpose(tile))
+    blocks[i] = wp.block_dim()
 
 
 @wp.kernel
@@ -1081,26 +1089,32 @@ class TestMetal(unittest.TestCase):
         np.testing.assert_array_equal(metal[1:], a[1:] @ a[1:].transpose(0, 2, 1))
 
     def test_tile_gather(self):
-        """The threads of a block gather the elements of a tile through a tile of indices, and view it as a matrix."""
+        """The threads of a block gather the elements of a tile through a tile of indices, and view it as a matrix.
+
+        Each thread keeps its own indices, so the memory of the block only has to hold the gathered tile. The
+        larger tile here would not fit into it together with its indices.
+        """
         rng = np.random.default_rng(42)
         count = 16
         values = rng.standard_normal((count, 100)).astype(np.float32)
-        indices = rng.integers(0, 100, TILE_AREA).astype(np.int32)
 
-        def run(device):
-            out = wp.zeros((count, TILE, TILE), dtype=float, device=device)
-            blocks = wp.zeros(count, dtype=int, device=device)
-            inputs = [wp.array(values, dtype=float, device=device), wp.array(indices, dtype=int, device=device)]
-            wp.launch_tiled(
-                tile_gather_kernel, dim=[count], inputs=inputs, outputs=[out, blocks], block_dim=32, device=device
-            )
-            if device == "metal":
-                np.testing.assert_array_equal(blocks.numpy(), 32)
-            return out.numpy()
+        for size in (TILE_AREA, 5000):
+            kernel = create_tile_gather_kernel(size)
+            indices = rng.integers(0, 100, size).astype(np.int32)
 
-        cpu, metal = run_on_cpu_and_metal(run)
-        np.testing.assert_array_equal(metal, cpu)
-        np.testing.assert_array_equal(metal, values[:, indices].reshape(count, TILE, TILE))
+            def run(device, kernel=kernel, indices=indices, size=size):
+                out = wp.zeros((count, size // TILE, TILE), dtype=float, device=device)
+                blocks = wp.zeros(count, dtype=int, device=device)
+                inputs = [wp.array(values, dtype=float, device=device), wp.array(indices, dtype=int, device=device)]
+                wp.launch_tiled(kernel, dim=[count], inputs=inputs, outputs=[out, blocks], block_dim=32, device=device)
+                if device == "metal":
+                    np.testing.assert_array_equal(blocks.numpy(), 32)
+                return out.numpy()
+
+            with self.subTest(size=size):
+                cpu, metal = run_on_cpu_and_metal(run)
+                np.testing.assert_array_equal(metal, cpu)
+                np.testing.assert_array_equal(metal, values[:, indices].reshape(count, size // TILE, TILE))
 
     def test_tile_blocks(self):
         """A block of a tiled launch is a group of threads, whose index in the group ends ``wp.tid()``."""
@@ -1151,12 +1165,17 @@ class TestMetal(unittest.TestCase):
         np.testing.assert_array_equal(metal, cpu)
         np.testing.assert_array_equal(metal, x.sum(axis=1))
 
-        # A shared tile of this size is larger than the memory that a threadgroup has on Apple GPUs.
+        # A tile of this size that a block has to share is larger than the memory that a threadgroup has on
+        # Apple GPUs.
         a = rng.standard_normal((count, LARGE_TILE, LARGE_TILE)).astype(np.float32)
         out = wp.zeros(a.shape, dtype=float, device="metal")
+        blocks = wp.zeros(count, dtype=int, device="metal")
         inputs = [wp.array(a, dtype=float, device="metal")]
-        wp.launch_tiled(tile_large_kernel, dim=[count], inputs=inputs, outputs=[out], block_dim=32, device="metal")
-        np.testing.assert_array_equal(out.numpy(), a)
+        wp.launch_tiled(
+            tile_large_kernel, dim=[count], inputs=inputs, outputs=[out, blocks], block_dim=32, device="metal"
+        )
+        np.testing.assert_array_equal(blocks.numpy(), 1)
+        np.testing.assert_array_equal(out.numpy(), a.transpose(0, 2, 1))
 
     def test_unsupported_block_size(self):
         """A block cannot have more threads than a threadgroup."""
