@@ -1432,6 +1432,7 @@ WP_API int wp_nvrtc_version() { return 0; }
 
 WP_API void* wp_metal_get_context() { return NULL; }
 WP_API const char* wp_metal_device_name() { return ""; }
+WP_API size_t wp_metal_max_threadgroup_memory() { return 0; }
 WP_API void* wp_metal_alloc(size_t s) { return NULL; }
 WP_API void wp_metal_free(void* ptr) { }
 WP_API bool wp_metal_synchronize() { return true; }
@@ -1449,7 +1450,8 @@ WP_API bool wp_metal_launch_kernel(
     const void* args,
     size_t args_size,
     const int* pointer_offsets,
-    int pointer_count
+    int pointer_count,
+    int block_dim
 )
 {
     return false;

@@ -63,10 +63,11 @@ struct MetalModule {
 // The most commands that one command buffer collects while the GPU is busy.
 const int BATCH_MAX_COMMANDS = 64;
 
-// The most threads of a launch that form one threadgroup. Kernels use no threadgroup memory, so
-// the size only affects scheduling: a launch of few, large groups runs slower than the same
-// launch in more groups, and much smaller groups cost more to schedule. The environment variable
-// WARP_METAL_THREADGROUP_SIZE replaces it, since the best size depends on the GPU.
+// The most threads that form one threadgroup in a launch whose blocks are single threads. Such a
+// launch uses no threadgroup memory, so the size only affects scheduling: a launch of few, large
+// groups runs slower than the same launch in more groups, and much smaller groups cost more to
+// schedule. The environment variable WARP_METAL_THREADGROUP_SIZE replaces it, since the best size
+// depends on the GPU. A launch with larger blocks makes each block a threadgroup instead.
 const NSUInteger THREADGROUP_SIZE = 128;
 
 // Arguments up to this size are copied into the command buffer, the limit Metal documents for setBytes.
@@ -235,6 +236,12 @@ const char* wp_metal_device_name()
     if (MetalState* state = metal_state())
         snprintf(name, sizeof(name), "%s", state->device.name.UTF8String);
     return name;
+}
+
+size_t wp_metal_max_threadgroup_memory()
+{
+    MetalState* state = metal_state();
+    return state ? state->device.maxThreadgroupMemoryLength : 0;
 }
 
 // ponytail: one MTLBuffer per allocation, each at least a page. Sub-allocate from a heap if
@@ -502,7 +509,8 @@ bool wp_metal_launch_kernel(
     const void* args,
     size_t args_size,
     const int* pointer_offsets,
-    int pointer_count
+    int pointer_count,
+    int block_dim
 )
 {
     MetalState* state = metal_state();
@@ -513,6 +521,19 @@ bool wp_metal_launch_kernel(
 
     @autoreleasepool {
         id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)kernel;
+
+        // The threads of a block cooperate through threadgroup memory and barriers, so a block is a threadgroup.
+        NSUInteger group_size = threadgroup_size(pipeline);
+        if (block_dim > 1) {
+            if ((NSUInteger)block_dim > pipeline.maxTotalThreadsPerThreadgroup) {
+                wp::set_error_string(
+                    "block_dim=%d exceeds the %lu threads that a threadgroup of this kernel can have", block_dim,
+                    (unsigned long)pipeline.maxTotalThreadsPerThreadgroup
+                );
+                return false;
+            }
+            group_size = (NSUInteger)block_dim;
+        }
 
         // Rewrite the host addresses in a copy of the arguments with the addresses the GPU uses.
         std::vector<uint8_t> gpu_args((const uint8_t*)args, (const uint8_t*)args + args_size);
@@ -568,8 +589,7 @@ bool wp_metal_launch_kernel(
             [state->open_buffers addObject:buffer];
         }
 
-        [encoder dispatchThreads:MTLSizeMake(dim, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(threadgroup_size(pipeline), 1, 1)];
+        [encoder dispatchThreads:MTLSizeMake(dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(group_size, 1, 1)];
         commit_if_due(state);
         return true;
     }

@@ -296,6 +296,7 @@ def printf_kernel(out: wp.array[int]):
 
 
 TILE = 8
+TILE_AREA = TILE * TILE
 
 
 @wp.func
@@ -312,6 +313,7 @@ def create_tile_solve_kernel(size: int):
         x_lower: wp.array2d[float],
         factor_upper: wp.array3d[float],
         factor_lower: wp.array3d[float],
+        factor_copy: wp.array3d[float],
     ):
         i = wp.tid()
         rhs = wp.tile_load(b[i], shape=size)
@@ -326,6 +328,9 @@ def create_tile_solve_kernel(size: int):
         wp.tile_store(x_lower[i], wp.tile_cholesky_solve(lower, rhs))
         wp.tile_store(factor_lower[i], lower)
 
+        # the factor in a tile of its own
+        wp.tile_store(factor_copy[i], wp.tile_cholesky(wp.tile_load(a[i], shape=(size, size), storage="shared")))
+
     return tile_solve_kernel
 
 
@@ -336,6 +341,7 @@ def tile_map_kernel(
     out: wp.array2d[float],
     sums: wp.array[float],
     padded: wp.array2d[float],
+    blocks: wp.array[int],
 ):
     i = wp.tid()
     a = wp.tile_load(x[i], shape=TILE)
@@ -343,6 +349,7 @@ def tile_map_kernel(
     c = wp.tile_map(scaled_difference, a, b)
     wp.tile_store(out[i], wp.tile_map(wp.mul, c, 0.5))
     sums[i] = wp.tile_reduce(wp.add, c)[0]
+    blocks[i] = wp.block_dim()
 
     # A tile that extends past the end of the array loads zeros there and stores only what fits.
     tail = wp.tile_load(x[i], shape=TILE, offset=TILE // 2)
@@ -370,7 +377,11 @@ def tile_matmul_loop_kernel(a: wp.array3d[float], count: int, out: wp.array3d[fl
 
 @wp.kernel
 def tile_sort_kernel(
-    keys: wp.array2d[float], values: wp.array2d[int], sorted_keys: wp.array2d[float], sorted_values: wp.array2d[int]
+    keys: wp.array2d[float],
+    values: wp.array2d[int],
+    sorted_keys: wp.array2d[float],
+    sorted_values: wp.array2d[int],
+    blocks: wp.array[int],
 ):
     i = wp.tid()
     key_tile = wp.tile_load(keys[i], shape=TILE)
@@ -378,6 +389,56 @@ def tile_sort_kernel(
     wp.tile_sort(key_tile, value_tile)
     wp.tile_store(sorted_keys[i], key_tile)
     wp.tile_store(sorted_values[i], value_tile)
+    blocks[i] = wp.block_dim()
+
+
+@wp.kernel
+def tile_gather_kernel(
+    values: wp.array2d[float], indices: wp.array[int], out: wp.array3d[float], blocks: wp.array[int]
+):
+    i = wp.tid()
+    index_tile = wp.tile_load(indices, shape=(TILE_AREA,), storage="shared")
+    picked = wp.tile_load_indexed(values[i], index_tile, shape=(TILE_AREA,), storage="shared")
+    wp.tile_store(out[i], wp.tile_reshape(picked, (TILE, TILE)))
+    blocks[i] = wp.block_dim()
+
+
+@wp.kernel
+def tile_lane_kernel(x: wp.array2d[float], sums: wp.array[float], lanes: wp.array2d[int]):
+    i, lane = wp.tid()
+    total = wp.tile_reduce(wp.add, wp.tile_load(x[i], shape=wp.static(3 * TILE)))
+    # every thread of the block holds the sum, and one of them stores it
+    if lane == 0:
+        sums[i] = total[0]
+    lanes[i, lane] = wp.block_dim()
+
+
+@wp.kernel
+def tile_block_sum_kernel(x: wp.array[float], out: wp.array[float]):
+    i = wp.tid()
+    # a tile of the values that the threads of the block hold
+    out[i] = wp.tile_reduce(wp.add, wp.tile(2.0 * x[i]))[0]
+
+
+@wp.func
+def tile_total(x: wp.array[float]):
+    return wp.tile_reduce(wp.add, wp.tile_load(x, shape=TILE))[0]
+
+
+@wp.kernel
+def tile_function_kernel(x: wp.array2d[float], sums: wp.array[float], blocks: wp.array[int]):
+    i = wp.tid()
+    sums[i] = tile_total(x[i])
+    blocks[i] = wp.block_dim()
+
+
+LARGE_TILE = 96
+
+
+@wp.kernel
+def tile_large_kernel(a: wp.array3d[float], out: wp.array3d[float]):
+    i = wp.tid()
+    wp.tile_store(out[i], wp.tile_load(a[i], shape=(LARGE_TILE, LARGE_TILE), storage="shared"))
 
 
 @wp.kernel
@@ -902,15 +963,15 @@ class TestMetal(unittest.TestCase):
         np.testing.assert_array_equal(out.numpy(), np.arange(8))
 
     def test_tile_cholesky(self):
-        """Tiled launches run one thread per block, which factors and solves a system on its own.
+        """The threads of a block factor and solve a system together, each working on the rows that are its own.
 
-        The GPU compiler unrolls loops this short unless they are marked, which loses elements of
-        the factor, see ``WP_NO_UNROLL`` in ``metal_builtin.h``.
+        A block with fewer threads than the matrix has rows gives a thread several rows, and one thread does
+        all of the work in a block of its own.
         """
         rng = np.random.default_rng(42)
         count = 16
 
-        def check(size):
+        def check(size, block_dim):
             kernel = create_tile_solve_kernel(size)
             m = rng.standard_normal((count, size, size)).astype(np.float32)
             a = m @ m.transpose(0, 2, 1) + size * np.eye(size, dtype=np.float32)
@@ -918,24 +979,25 @@ class TestMetal(unittest.TestCase):
 
             def run(device):
                 outputs = [wp.zeros((count, size), dtype=float, device=device) for _ in range(2)]
-                outputs += [wp.zeros((count, size, size), dtype=float, device=device) for _ in range(2)]
+                outputs += [wp.zeros((count, size, size), dtype=float, device=device) for _ in range(3)]
                 inputs = [wp.array(a, dtype=float, device=device), wp.array(b, dtype=float, device=device)]
-                wp.launch_tiled(kernel, dim=[count], inputs=inputs, outputs=outputs, block_dim=32, device=device)
+                wp.launch_tiled(kernel, dim=[count], inputs=inputs, outputs=outputs, block_dim=block_dim, device=device)
                 return [output.numpy() for output in outputs]
 
             cpu, metal = run_on_cpu_and_metal(run)
             for cpu_output, metal_output in zip(cpu, metal, strict=True):
                 np.testing.assert_allclose(metal_output, cpu_output, rtol=1e-4, atol=1e-5)
-            x_upper, x_lower, factor_upper, factor_lower = metal
+            x_upper, x_lower, factor_upper, factor_lower, factor_copy = metal
             solution = np.linalg.solve(a, b[..., None])[..., 0]
             np.testing.assert_allclose(x_upper, solution, rtol=1e-3, atol=1e-4)
             np.testing.assert_allclose(x_lower, solution, rtol=1e-3, atol=1e-4)
             np.testing.assert_allclose(factor_lower, np.linalg.cholesky(a), rtol=1e-3, atol=1e-4)
             np.testing.assert_allclose(factor_upper, factor_lower.transpose(0, 2, 1), rtol=1e-4, atol=1e-5)
+            np.testing.assert_allclose(factor_copy, factor_lower, rtol=1e-4, atol=1e-5)
 
-        for size in (6, 9):
-            with self.subTest(size=size):
-                check(size)
+        for size, block_dim in ((6, 32), (9, 4), (9, 1)):
+            with self.subTest(size=size, block_dim=block_dim):
+                check(size, block_dim)
 
     def test_matrix_chain(self):
         """Functions that take values of many components are inlined into their callers, see ``metal_builtin.h``."""
@@ -958,6 +1020,7 @@ class TestMetal(unittest.TestCase):
             np.testing.assert_allclose(metal_output, expected, rtol=1e-3, atol=1e-2)
 
     def test_tile_maps(self):
+        """The threads of a block each map their elements of a tile, and reduce a tile together."""
         rng = np.random.default_rng(42)
         count = 16
         x = rng.integers(-8, 9, (count, TILE)).astype(np.float32)
@@ -969,8 +1032,13 @@ class TestMetal(unittest.TestCase):
                 wp.zeros(count, dtype=float, device=device),
                 wp.zeros((count, TILE), dtype=float, device=device),
             ]
+            blocks = wp.zeros(count, dtype=int, device=device)
             inputs = [wp.array(x, dtype=float, device=device), wp.array(y, dtype=float, device=device)]
-            wp.launch_tiled(tile_map_kernel, dim=[count], inputs=inputs, outputs=outputs, block_dim=32, device=device)
+            wp.launch_tiled(
+                tile_map_kernel, dim=[count], inputs=inputs, outputs=[*outputs, blocks], block_dim=32, device=device
+            )
+            if device == "metal":
+                np.testing.assert_array_equal(blocks.numpy(), 32)
             return [output.numpy() for output in outputs]
 
         cpu, metal = run_on_cpu_and_metal(run)
@@ -1011,7 +1079,93 @@ class TestMetal(unittest.TestCase):
         np.testing.assert_array_equal(metal, cpu)
         np.testing.assert_array_equal(metal[1:], a[1:] @ a[1:].transpose(0, 2, 1))
 
+    def test_tile_gather(self):
+        """The threads of a block gather the elements of a tile through a tile of indices, and view it as a matrix."""
+        rng = np.random.default_rng(42)
+        count = 16
+        values = rng.standard_normal((count, 100)).astype(np.float32)
+        indices = rng.integers(0, 100, TILE_AREA).astype(np.int32)
+
+        def run(device):
+            out = wp.zeros((count, TILE, TILE), dtype=float, device=device)
+            blocks = wp.zeros(count, dtype=int, device=device)
+            inputs = [wp.array(values, dtype=float, device=device), wp.array(indices, dtype=int, device=device)]
+            wp.launch_tiled(
+                tile_gather_kernel, dim=[count], inputs=inputs, outputs=[out, blocks], block_dim=32, device=device
+            )
+            if device == "metal":
+                np.testing.assert_array_equal(blocks.numpy(), 32)
+            return out.numpy()
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        np.testing.assert_array_equal(metal, cpu)
+        np.testing.assert_array_equal(metal, values[:, indices].reshape(count, TILE, TILE))
+
+    def test_tile_blocks(self):
+        """A block of a tiled launch is a group of threads, whose index in the group ends ``wp.tid()``."""
+        rng = np.random.default_rng(42)
+        count = 16
+        x = rng.integers(-8, 9, (count, 3 * TILE)).astype(np.float32)
+
+        def run(device):
+            sums = wp.zeros(count, dtype=float, device=device)
+            lanes = wp.zeros((count, TILE), dtype=int, device=device)
+            inputs = [wp.array(x, dtype=float, device=device)]
+            wp.launch_tiled(
+                tile_lane_kernel, dim=[count], inputs=inputs, outputs=[sums, lanes], block_dim=TILE, device=device
+            )
+            return sums.numpy(), lanes.numpy()
+
+        (cpu_sums, _), (metal_sums, metal_lanes) = run_on_cpu_and_metal(run)
+        np.testing.assert_array_equal(metal_sums, cpu_sums)
+        np.testing.assert_array_equal(metal_sums, x.sum(axis=1))
+        np.testing.assert_array_equal(metal_lanes, TILE)
+
+        # Without a tiled launch, the threads of the launch form the blocks in their order, as on CUDA.
+        x = rng.integers(-8, 9, 4 * TILE).astype(np.float32)
+        out = wp.zeros(x.size, dtype=float, device="metal")
+        inputs = [wp.array(x, dtype=float, device="metal")]
+        wp.launch(tile_block_sum_kernel, dim=x.size, inputs=inputs, outputs=[out], block_dim=TILE, device="metal")
+        np.testing.assert_array_equal(out.numpy(), np.repeat(2.0 * x.reshape(4, TILE).sum(axis=1), TILE))
+
+    def test_tile_blocks_of_one_thread(self):
+        """A kernel whose tiles the threads of a block cannot share runs with one thread in each block."""
+        rng = np.random.default_rng(42)
+        count = 4
+        x = rng.integers(-8, 9, (count, TILE)).astype(np.float32)
+
+        # A function has no threadgroup memory to share a tile in.
+        def run_function(device):
+            sums = wp.zeros(count, dtype=float, device=device)
+            blocks = wp.zeros(count, dtype=int, device=device)
+            inputs = [wp.array(x, dtype=float, device=device)]
+            wp.launch_tiled(
+                tile_function_kernel, dim=[count], inputs=inputs, outputs=[sums, blocks], block_dim=32, device=device
+            )
+            if device == "metal":
+                np.testing.assert_array_equal(blocks.numpy(), 1)
+            return sums.numpy()
+
+        cpu, metal = run_on_cpu_and_metal(run_function)
+        np.testing.assert_array_equal(metal, cpu)
+        np.testing.assert_array_equal(metal, x.sum(axis=1))
+
+        # A shared tile of this size is larger than the memory that a threadgroup has on Apple GPUs.
+        a = rng.standard_normal((count, LARGE_TILE, LARGE_TILE)).astype(np.float32)
+        out = wp.zeros(a.shape, dtype=float, device="metal")
+        inputs = [wp.array(a, dtype=float, device="metal")]
+        wp.launch_tiled(tile_large_kernel, dim=[count], inputs=inputs, outputs=[out], block_dim=32, device="metal")
+        np.testing.assert_array_equal(out.numpy(), a)
+
+    def test_unsupported_block_size(self):
+        """A block cannot have more threads than a threadgroup."""
+        x = wp.zeros((1, 3 * TILE), dtype=float, device="metal")
+        outputs = [wp.zeros(1, dtype=float, device="metal"), wp.zeros((1, 4096), dtype=int, device="metal")]
+        with self.assertRaisesRegex(RuntimeError, "block_dim=4096 exceeds"):
+            wp.launch_tiled(tile_lane_kernel, dim=[1], inputs=[x], outputs=outputs, block_dim=4096, device="metal")
+
     def test_tile_sort(self):
+        """A kernel with a tile function that has no version for cooperating threads runs with one thread per block."""
         rng = np.random.default_rng(42)
         count = 16
         # distinct keys in each row, so that the order of the values is unique
@@ -1021,9 +1175,11 @@ class TestMetal(unittest.TestCase):
         def run(device):
             sorted_keys = wp.zeros((count, TILE), dtype=float, device=device)
             sorted_values = wp.zeros((count, TILE), dtype=int, device=device)
+            blocks = wp.zeros(count, dtype=int, device=device)
             inputs = [wp.array(keys, dtype=float, device=device), wp.array(values, dtype=int, device=device)]
-            outputs = [sorted_keys, sorted_values]
+            outputs = [sorted_keys, sorted_values, blocks]
             wp.launch_tiled(tile_sort_kernel, dim=[count], inputs=inputs, outputs=outputs, block_dim=32, device=device)
+            np.testing.assert_array_equal(blocks.numpy(), 1)
             return [sorted_keys.numpy(), sorted_values.numpy()]
 
         cpu, metal = run_on_cpu_and_metal(run)

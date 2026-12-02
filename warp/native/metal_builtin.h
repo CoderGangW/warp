@@ -46,16 +46,23 @@
 #define builtin_tid3d(x, y, z) wp::tid(x, y, z, _idx, dim)
 #define builtin_tid4d(x, y, z, w) wp::tid(x, y, z, w, _idx, dim)
 
-// A block has one thread on Metal, see the tile section.
+// The number of threads in a block, which code generation defines for a module whose blocks
+// have more than one. See the tile section.
+#ifndef WP_TILE_BLOCK_DIM
 #define WP_TILE_BLOCK_DIM 1
+#endif
 #define builtin_block_dim() wp::block_dim()
 
 // Native snippets are compiled as they are written, so these stand in for what the snippets of
-// portable code use: the function attribute, the barrier between the threads of a block, which
-// has nothing to wait for with one thread, and the 64-bit bit scans.
+// portable code use: the function attribute, the barrier between the threads of a block, after
+// which each sees what the others stored in arrays, and the 64-bit bit scans.
 // They use C-style casts because generated code redefines int() and float().
 #define CUDA_CALLABLE
+#if WP_TILE_BLOCK_DIM == 1
 #define WP_TILE_SYNC()
+#else
+#define WP_TILE_SYNC() metal::threadgroup_barrier(metal::mem_flags::mem_device)
+#endif
 #define __builtin_ctzll(x) ((int)metal::ctz((ulong)(x)))
 #define __builtin_clzll(x) ((int)metal::clz((ulong)(x)))
 
@@ -1588,10 +1595,11 @@ template <typename T> inline array_t<T> view(const thread array_t<T>& src, int i
 // ---------------------------------------------------------------------------------------------
 // tiles
 //
-// On CUDA the threads of a block cooperate on a tile that lives in shared memory. On Metal a
-// block has a single thread, as it has by default on the CPU, so a tile is an array local to
-// that thread and the tile operations are plain loops over its elements. Tiles have one or
-// two dimensions.
+// A block of threads works on a tile, and the launch sets how many threads a block has. A block
+// of one thread, which a launch gets unless it asks for more, keeps a tile in an array local to
+// that thread, and the tile operations are plain loops over its elements. In a larger block the
+// threads cooperate on a tile as they do on CUDA, which the second half of this section
+// implements for some of the operations. Tiles have one or two dimensions.
 //
 // tile_map, tile_unary_map, tile_binary_map, and tile_reduce take a function, which the native
 // headers wrap in a lambda. Metal has no lambdas, so code generation writes those statements
@@ -1637,15 +1645,22 @@ struct tile_layout_strided_t<tile_shape_t<D0, D1>, tile_stride_t<S0, S1>> {
     static inline int offset(int linear) { return (linear / int(D1)) * int(S0) + (linear % int(D1)) * int(S1); }
 };
 
-// Assigning a tile of another kind copies its elements, and assigning a value fills the tile,
-// which is how tile_zeros() and tile_ones() initialize one.
 #define WP_TILE_MEMBERS(T, Layout)                                                               \
     typedef T value_type;                                                                        \
     typedef Layout layout_type;                                                                  \
     typedef typename Layout::shape_type shape_type;                                              \
     enum { Size = Layout::Size };
 
-#define WP_TILE_ASSIGNMENT(T, Layout)                                                            \
+template <typename Tile> inline int tile_size(const thread Tile& t) { return Tile::Size; }
+
+// Index of a Cholesky factor's element (row, col), which is stored transposed for an upper factor.
+inline int tile_factor_index(bool upper, int n, int row, int col) { return upper ? col * n + row : row * n + col; }
+
+#if WP_TILE_BLOCK_DIM == 1
+
+// Assigning a tile of another kind copies its elements, and assigning a value fills the tile,
+// which is how tile_zeros() and tile_ones() initialize one.
+#define WP_TILE_ASSIGNMENT(T, Layout)                                                          \
     template <typename Other> inline void operator=(const thread Other& other)                   \
     {                                                                                            \
         WP_NO_UNROLL for (int i = 0; i < Size; ++i)                                              \
@@ -1685,8 +1700,6 @@ template <typename T, typename Layout> struct tile_shared_t<T, Layout, false> {
     }
 };
 
-template <typename Tile> inline int tile_size(const thread Tile& t) { return Tile::Size; }
-
 template <typename Tile> inline typename Tile::value_type tile_get(const thread Tile& t, int linear)
 {
     return t.data[Tile::layout_type::offset(linear)];
@@ -1696,20 +1709,6 @@ template <typename Tile> inline void tile_set(thread Tile& t, int linear, typena
 {
     t.data[Tile::layout_type::offset(linear)] = value;
 }
-
-// Element i of a tile operand, or the operand itself where a map broadcasts a single value.
-template <typename T, typename Layout> inline T tile_operand(const thread tile_register_t<T, Layout>& t, int i)
-{
-    return tile_get(t, i);
-}
-
-template <typename T, typename Layout, bool Owner>
-inline T tile_operand(const thread tile_shared_t<T, Layout, Owner>& t, int i)
-{
-    return tile_get(t, i);
-}
-
-template <typename T> inline T tile_operand(const thread T& value, int i) { return value; }
 
 template <typename T, typename Shape, typename Strides, bool RequiresGrad>
 inline tile_shared_t<T, tile_layout_strided_t<Shape, Strides>, true> tile_alloc_empty()
@@ -2004,9 +2003,6 @@ inline TileC tile_matmul(
     return C;
 }
 
-// Index of the factor's element (row, col), which is stored transposed for an upper factor.
-inline int tile_factor_index(bool upper, int n, int row, int col) { return upper ? col * n + row : row * n + col; }
-
 // Cholesky factorization in place, following the scalar path of tile_cholesky.h. The first
 // argument is the handle of a CUDA library function, which is unused here.
 template <bool Upper, bool ZeroOpposite, typename Fwd, typename TileA>
@@ -2090,6 +2086,471 @@ inline TileX tile_cholesky_solve(Fwd fun_forward, const thread TileA& A, const t
     }
     return X;
 }
+
+#else  // WP_TILE_BLOCK_DIM > 1
+
+// The threads of a block cooperate on its tiles. A block is a threadgroup, and the index of a
+// thread in it is its lane. Every function here takes the lane of the calling thread first, and
+// a function that makes a tile takes that tile next, unless it is already among the arguments.
+// Code generation passes both.
+//
+// A register tile is spread over the threads: each keeps the elements whose index leaves its
+// lane as the remainder of a division by the block size. The threads therefore work on matching
+// elements of register tiles without sharing memory. A shared tile is in threadgroup memory,
+// which only a kernel function can declare, so code generation declares the storage that the
+// tile points to. Any thread can read any element of a shared tile once the threads that stored
+// it have passed a barrier, which is why a function that stores into one ends in tile_sync().
+//
+// Only some of the functions of a block with one thread have a counterpart here. A kernel that
+// uses another one does not compile for this block size, and the launch then runs it with one
+// thread in each block.
+
+inline void tile_sync() { metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup); }
+
+template <typename T, typename Layout> struct tile_register_t {
+    WP_TILE_MEMBERS(T, Layout)
+    T data[(int(Layout::Size) + WP_TILE_BLOCK_DIM - 1) / WP_TILE_BLOCK_DIM];
+};
+
+template <typename T, typename Layout, bool Owner = true> struct tile_shared_t {
+    WP_TILE_MEMBERS(T, Layout)
+    threadgroup T* data;
+
+    inline tile_shared_t(decltype(nullptr))
+        : data(nullptr)
+    {
+    }
+
+    inline tile_shared_t(threadgroup T* storage)
+        : data(storage)
+    {
+    }
+
+    // Copying the elements takes every thread of the block, which only a tile function arranges.
+    void operator=(const thread tile_shared_t& other) = delete;
+};
+
+// A thread reads and writes the elements of a register tile that it keeps, and any element of a shared tile.
+template <typename T, typename Layout> inline T tile_get(const thread tile_register_t<T, Layout>& t, int linear)
+{
+    return t.data[linear / WP_TILE_BLOCK_DIM];
+}
+
+template <typename T, typename Layout, bool Owner>
+inline T tile_get(const thread tile_shared_t<T, Layout, Owner>& t, int linear)
+{
+    return t.data[Layout::offset(linear)];
+}
+
+template <typename T, typename Layout>
+inline void
+tile_set(thread tile_register_t<T, Layout>& t, int linear, typename tile_register_t<T, Layout>::value_type value)
+{
+    t.data[linear / WP_TILE_BLOCK_DIM] = value;
+}
+
+template <typename T, typename Layout, bool Owner>
+inline void tile_set(
+    const thread tile_shared_t<T, Layout, Owner>& t,
+    int linear,
+    typename tile_shared_t<T, Layout, Owner>::value_type value
+)
+{
+    t.data[Layout::offset(linear)] = value;
+}
+
+// Ends a function in which the threads stored their elements of a tile.
+template <typename T, typename Layout> inline void tile_stored(const thread tile_register_t<T, Layout>& t) { }
+
+template <typename T, typename Layout, bool Owner>
+inline void tile_stored(const thread tile_shared_t<T, Layout, Owner>& t)
+{
+    tile_sync();
+}
+
+template <typename Tile> inline void tile_fill(uint lane, thread Tile& dest, typename Tile::value_type value)
+{
+#pragma clang loop unroll(disable)
+    for (int i = lane; i < int(Tile::Size); i += WP_TILE_BLOCK_DIM)
+        tile_set(dest, i, value);
+    tile_stored(dest);
+}
+
+template <typename T, unsigned... Shape, typename Tile> inline void tile_zeros(uint lane, thread Tile& dest)
+{
+    tile_fill(lane, dest, T());
+}
+
+template <typename T, unsigned... Shape, typename Tile> inline void tile_ones(uint lane, thread Tile& dest)
+{
+    tile_fill(lane, dest, T(1));
+}
+
+// Builds a tile from the value that each thread of the block holds.
+template <typename T, typename Tile> inline void tile(uint lane, thread Tile& dest, T x)
+{
+    static_assert(int(Tile::Size) == WP_TILE_BLOCK_DIM, "a tile of thread values has one element for each thread");
+    tile_set(dest, lane, x);
+    tile_stored(dest);
+}
+
+template <typename T, int Len, typename Tile>
+inline void tile_arange(uint lane, thread Tile& dest, T start, T stop, T step)
+{
+#pragma clang loop unroll(disable)
+    for (int i = lane; i < Len; i += WP_TILE_BLOCK_DIM)
+        tile_set(dest, i, start + T(i) * step);
+    tile_stored(dest);
+}
+
+// With bounds checking, elements past the end of the array load as zero and are not stored.
+template <typename T, bool BoundsCheck, bool Aligned, unsigned D0, typename Tile>
+inline void tile_load(uint lane, thread Tile& dest, const thread array_t<T>& src, int x)
+{
+#pragma clang loop unroll(disable)
+    for (int i = lane; i < int(D0); i += WP_TILE_BLOCK_DIM) {
+        bool valid = !BoundsCheck || x + i < src.shape.dims[0];
+        tile_set(dest, i, valid ? *data_at_byte_offset(src, int64_t(x + i) * src.strides[0]) : T());
+    }
+    tile_stored(dest);
+}
+
+template <typename T, bool BoundsCheck, bool Aligned, unsigned D0, unsigned D1, typename Tile>
+inline void tile_load(uint lane, thread Tile& dest, const thread array_t<T>& src, int x, int y)
+{
+#pragma clang loop unroll(disable)
+    for (int linear = lane; linear < int(D0 * D1); linear += WP_TILE_BLOCK_DIM) {
+        const int i = linear / int(D1);
+        const int j = linear % int(D1);
+        bool valid = !BoundsCheck || (x + i < src.shape.dims[0] && y + j < src.shape.dims[1]);
+        int64_t offset = int64_t(x + i) * src.strides[0] + int64_t(y + j) * src.strides[1];
+        tile_set(dest, linear, valid ? *data_at_byte_offset(src, offset) : T());
+    }
+    tile_stored(dest);
+}
+
+// Gathers the elements that a tile of indices selects. An index outside the array loads zero.
+template <unsigned D0, typename T, typename IndicesTile, typename Tile>
+inline void tile_load_indexed(
+    uint lane, thread Tile& dest, const thread array_t<T>& src, const thread IndicesTile& indices, int axis, int x
+)
+{
+#pragma clang loop unroll(disable)
+    for (int i = lane; i < int(D0); i += WP_TILE_BLOCK_DIM) {
+        int index = x + tile_get(indices, i);
+        bool valid = index >= 0 && index < src.shape.dims[0];
+        tile_set(dest, i, valid ? *data_at_byte_offset(src, int64_t(index) * src.strides[0]) : T());
+    }
+    tile_stored(dest);
+}
+
+template <typename T, bool BoundsCheck, bool Aligned, typename Tile>
+inline void tile_store(uint lane, const thread array_t<T>& dest, int x, const thread Tile& src)
+{
+    static_assert(Tile::shape_type::N == 1, "a one-dimensional tile takes one offset");
+#pragma clang loop unroll(disable)
+    for (int i = lane; i < int(Tile::Size); i += WP_TILE_BLOCK_DIM)
+        if (!BoundsCheck || x + i < dest.shape.dims[0])
+            *data_at_byte_offset(dest, int64_t(x + i) * dest.strides[0]) = tile_get(src, i);
+}
+
+template <typename T, bool BoundsCheck, bool Aligned, typename Tile>
+inline void tile_store(uint lane, const thread array_t<T>& dest, int x, int y, const thread Tile& src)
+{
+    static_assert(Tile::shape_type::N == 2, "a two-dimensional tile takes two offsets");
+    const int cols = Tile::shape_type::dim(1);
+#pragma clang loop unroll(disable)
+    for (int linear = lane; linear < int(Tile::Size); linear += WP_TILE_BLOCK_DIM) {
+        const int i = linear / cols;
+        const int j = linear % cols;
+        if (!BoundsCheck || (x + i < dest.shape.dims[0] && y + j < dest.shape.dims[1])) {
+            int64_t offset = int64_t(x + i) * dest.strides[0] + int64_t(y + j) * dest.strides[1];
+            *data_at_byte_offset(dest, offset) = tile_get(src, linear);
+        }
+    }
+}
+
+// A view shares the storage of a shared tile, whose elements its layout places differently.
+template <typename ReturnTile, typename Tile>
+inline void tile_reshape(uint lane, thread ReturnTile& view, const thread Tile& t)
+{
+    static_assert(int(ReturnTile::Size) == int(Tile::Size), "a reshaped tile keeps its number of elements");
+    view.data = t.data;
+}
+
+template <typename View, typename Tile> inline void tile_transpose(uint lane, thread View& view, const thread Tile& t)
+{
+    view.data = t.data;
+}
+
+template <unsigned D0, unsigned D1, unsigned S0, unsigned S1, typename View, typename Tile>
+inline void tile_broadcast(uint lane, thread View& view, const thread Tile& t)
+{
+    view.data = t.data;
+}
+
+template <typename T, typename Layout, bool Owner>
+inline T tile_extract(uint lane, const thread tile_shared_t<T, Layout, Owner>& t, int i)
+{
+    return tile_get(t, i);
+}
+
+template <typename T, typename Layout, bool Owner>
+inline T tile_extract(uint lane, const thread tile_shared_t<T, Layout, Owner>& t, int i, int j)
+{
+    return tile_get(t, i * Layout::shape_type::dim(1) + j);
+}
+
+template <typename TileA, typename TileB>
+inline void tile_add_inplace(uint lane, thread TileA& a, const thread TileB& b)
+{
+#pragma clang loop unroll(disable)
+    for (int i = lane; i < int(TileA::Size); i += WP_TILE_BLOCK_DIM)
+        tile_set(a, i, add(tile_get(a, i), tile_get(b, i)));
+    tile_stored(a);
+}
+
+template <typename Dest, typename Tile, typename S>
+inline void tile_mul(uint lane, thread Dest& dest, const thread Tile& a, S s)
+{
+#pragma clang loop unroll(disable)
+    for (int i = lane; i < int(Tile::Size); i += WP_TILE_BLOCK_DIM)
+        tile_set(dest, i, mul(tile_get(a, i), s));
+    tile_stored(dest);
+}
+
+// C = alpha * A * B + beta * C, where each thread computes its elements of C from the rows of A and the
+// columns of B, which are therefore shared tiles. The leading arguments are the handles of CUDA library
+// functions, which are unused here.
+template <
+    typename Fwd,
+    typename AdjA,
+    typename AdjB,
+    typename T,
+    typename LayoutA,
+    bool OwnerA,
+    typename LayoutB,
+    bool OwnerB,
+    typename TileC,
+    typename Alpha,
+    typename Beta>
+inline void tile_matmul(
+    uint lane,
+    Fwd fun_forward,
+    AdjA fun_backward_A,
+    AdjB fun_backward_B,
+    const thread tile_shared_t<T, LayoutA, OwnerA>& A,
+    const thread tile_shared_t<T, LayoutB, OwnerB>& B,
+    thread TileC& C,
+    Alpha alpha,
+    Beta beta
+)
+{
+    const int cols = TileC::shape_type::dim(1);
+    const int inner = LayoutA::shape_type::dim(1);
+
+#pragma clang loop unroll(disable)
+    for (int linear = lane; linear < int(TileC::Size); linear += WP_TILE_BLOCK_DIM) {
+        const int i = linear / cols;
+        const int j = linear % cols;
+        T sum = T();
+#pragma clang loop unroll(disable)
+        for (int k = 0; k < inner; ++k)
+            sum += tile_get(A, i * inner + k) * tile_get(B, k * cols + j);
+        // As in BLAS, C is not read when beta is zero, so what a new tile holds cannot reach the result.
+        tile_set(C, linear, T(beta) == T(0) ? T(alpha) * sum : T(alpha) * sum + T(beta) * tile_get(C, linear));
+    }
+    tile_stored(C);
+}
+
+// The first row from the given one on that the lane computes: row i of a factor or of a solution belongs to
+// the thread whose lane is the remainder of i divided by the block size.
+inline int tile_lane_row(int from, uint lane)
+{
+    return from + int((lane + WP_TILE_BLOCK_DIM - uint(from) % WP_TILE_BLOCK_DIM) % WP_TILE_BLOCK_DIM);
+}
+
+// Completes a Cholesky factorization in place whose first diagonal element already holds its square root.
+// Step j fills in column j: each thread computes it for its rows, from elements that earlier steps
+// completed, and the thread of row j + 1, whose row is complete with it, also computes that row's diagonal
+// element. The barrier that ends the step lets the next one read them.
+template <bool Upper, typename T, typename Layout, bool Owner>
+inline void tile_cholesky_columns(uint lane, const thread tile_shared_t<T, Layout, Owner>& A)
+{
+    const int n = Layout::shape_type::dim(1);
+
+#pragma clang loop unroll(disable)
+    for (int j = 0; j + 1 < n; ++j) {
+        const T inv_s = T(1) / tile_get(A, j * n + j);
+#pragma clang loop unroll(disable)
+        for (int i = tile_lane_row(j + 1, lane); i < n; i += WP_TILE_BLOCK_DIM) {
+            T s_i = tile_get(A, tile_factor_index(Upper, n, i, j));
+#pragma clang loop unroll(disable)
+            for (int k = 0; k < j; ++k)
+                s_i -= tile_get(A, tile_factor_index(Upper, n, i, k)) * tile_get(A, tile_factor_index(Upper, n, j, k));
+            s_i *= inv_s;
+            tile_set(A, tile_factor_index(Upper, n, i, j), s_i);
+
+            if (i == j + 1) {
+                T diagonal = tile_get(A, i * n + i) - s_i * s_i;
+#pragma clang loop unroll(disable)
+                for (int k = 0; k < j; ++k) {
+                    T value = tile_get(A, tile_factor_index(Upper, n, i, k));
+                    diagonal -= value * value;
+                }
+                tile_set(A, i * n + i, sqrt(diagonal));
+            }
+        }
+        tile_sync();
+    }
+}
+
+// Whether an element of a square matrix is in the triangle that a Cholesky factor leaves empty.
+inline bool tile_factor_opposite(bool upper, int row, int col) { return upper ? row > col : col > row; }
+
+// Cholesky factorization in place. The first argument is the handle of a CUDA library function, which is
+// unused here.
+template <bool Upper, bool ZeroOpposite, typename Fwd, typename T, typename Layout, bool Owner>
+inline void tile_cholesky_inplace(uint lane, Fwd fun_forward, const thread tile_shared_t<T, Layout, Owner>& A)
+{
+    static_assert(Layout::shape_type::N == 2, "tile_cholesky_inplace() takes a square matrix tile");
+    const int n = Layout::shape_type::dim(1);
+
+    if (ZeroOpposite) {
+#pragma clang loop unroll(disable)
+        for (int linear = lane; linear < n * n; linear += WP_TILE_BLOCK_DIM)
+            if (tile_factor_opposite(Upper, linear / n, linear % n))
+                tile_set(A, linear, T());
+    }
+    if (lane == 0)
+        tile_set(A, 0, sqrt(tile_get(A, 0)));
+    tile_sync();
+    tile_cholesky_columns<Upper>(lane, A);
+}
+
+// Cholesky factorization into another tile, which gets zeros in the triangle opposite to the factor. Only
+// the factor's triangle of A is read. The first three arguments are handles of CUDA library functions,
+// which are unused here.
+template <
+    bool Upper,
+    typename Fwd,
+    typename BkwdGemm,
+    typename BkwdTrsm,
+    typename TileA,
+    typename T,
+    typename Layout,
+    bool Owner>
+inline void tile_cholesky(
+    uint lane,
+    Fwd fun_forward,
+    BkwdGemm fun_bkwd_gemm,
+    BkwdTrsm fun_bkwd_trsm,
+    const thread TileA& A,
+    const thread tile_shared_t<T, Layout, Owner>& Out
+)
+{
+    static_assert(TileA::shape_type::N == 2, "tile_cholesky() takes a square matrix tile");
+    const int n = Layout::shape_type::dim(1);
+
+#pragma clang loop unroll(disable)
+    for (int linear = lane; linear < n * n; linear += WP_TILE_BLOCK_DIM) {
+        T value = tile_factor_opposite(Upper, linear / n, linear % n) ? T() : tile_get(A, linear);
+        tile_set(Out, linear, linear == 0 ? sqrt(value) : value);
+    }
+    tile_sync();
+    tile_cholesky_columns<Upper>(lane, Out);
+}
+
+template <typename T> inline T tile_divide(T value, T diagonal)
+{
+    return (diagonal != T(0)) ? value / diagonal : value;
+}
+
+// Solves with a Cholesky factor by forward and back substitution. Both go through the columns of the
+// factor: a step subtracts the term of a solved element from the elements that are still open, each thread
+// for its rows, and the thread whose element just got its last term divides it by the diagonal. The barrier
+// that ends the step lets the next one read that element.
+template <
+    bool Upper,
+    typename Fwd,
+    typename T,
+    typename LayoutA,
+    bool OwnerA,
+    typename TileY,
+    typename LayoutX,
+    bool OwnerX>
+inline void tile_cholesky_solve(
+    uint lane,
+    Fwd fun_forward,
+    const thread tile_shared_t<T, LayoutA, OwnerA>& A,
+    const thread TileY& Y,
+    const thread tile_shared_t<T, LayoutX, OwnerX>& X
+)
+{
+    static_assert(TileY::shape_type::N == 1, "tile_cholesky_solve() on Metal takes a vector right-hand side");
+    const int n = LayoutA::shape_type::dim(1);
+    const int last = n - 1;
+
+#pragma clang loop unroll(disable)
+    for (int i = lane; i < n; i += WP_TILE_BLOCK_DIM) {
+        T value = tile_get(Y, i);
+        if (i == 0) {
+            value = tile_divide(value, tile_get(A, 0));
+            // a single element is also where the back substitution starts
+            if (last == 0)
+                value = tile_divide(value, tile_get(A, 0));
+        }
+        tile_set(X, i, value);
+    }
+    tile_sync();
+
+#pragma clang loop unroll(disable)
+    for (int j = 0; j < last; ++j) {
+        const T x_j = tile_get(X, j);
+#pragma clang loop unroll(disable)
+        for (int i = tile_lane_row(j + 1, lane); i < n; i += WP_TILE_BLOCK_DIM) {
+            T value = tile_get(X, i) - tile_get(A, tile_factor_index(Upper, n, i, j)) * x_j;
+            if (i == j + 1) {
+                const T diagonal = tile_get(A, i * n + i);
+                value = tile_divide(value, diagonal);
+                // the last element is also where the back substitution starts
+                if (i == last)
+                    value = tile_divide(value, diagonal);
+            }
+            tile_set(X, i, value);
+        }
+        tile_sync();
+    }
+
+#pragma clang loop unroll(disable)
+    for (int j = last; j >= 1; --j) {
+        const T x_j = tile_get(X, j);
+#pragma clang loop unroll(disable)
+        for (int i = lane; i < j; i += WP_TILE_BLOCK_DIM) {
+            T value = tile_get(X, i) - tile_get(A, tile_factor_index(!Upper, n, i, j)) * x_j;
+            if (i + 1 == j)
+                value = tile_divide(value, tile_get(A, i * n + i));
+            tile_set(X, i, value);
+        }
+        tile_sync();
+    }
+}
+
+#endif  // WP_TILE_BLOCK_DIM
+
+// Element i of a tile operand, or the operand itself where a map broadcasts a single value.
+template <typename T, typename Layout> inline T tile_operand(const thread tile_register_t<T, Layout>& t, int i)
+{
+    return tile_get(t, i);
+}
+
+template <typename T, typename Layout, bool Owner>
+inline T tile_operand(const thread tile_shared_t<T, Layout, Owner>& t, int i)
+{
+    return tile_get(t, i);
+}
+
+template <typename T> inline T tile_operand(const thread T& value, int i) { return value; }
 
 }  // namespace wp
 

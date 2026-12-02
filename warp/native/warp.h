@@ -1026,6 +1026,8 @@ WP_API int wp_alloc_tracker_get_live_count();
 // Returns the handle that identifies the Metal device, or null where Metal cannot be used.
 WP_API void* wp_metal_get_context();
 WP_API const char* wp_metal_device_name();
+// Returns the bytes of threadgroup memory that a kernel can declare, which hold the tiles that a block shares.
+WP_API size_t wp_metal_max_threadgroup_memory();
 // Returns the host address of a shared buffer, which the GPU addresses through the same memory.
 WP_API void* wp_metal_alloc(size_t s);
 WP_API void wp_metal_free(void* ptr);
@@ -1038,6 +1040,7 @@ WP_API void wp_metal_unload_module(void* module);
 // The returned kernel is owned by the module and released with it.
 WP_API void* wp_metal_get_kernel(void* module, const char* name);
 // pointer_offsets lists the byte offsets in args of the host pointers to translate to GPU addresses.
+// A block_dim above 1 runs each block of that many threads as one threadgroup.
 WP_API bool wp_metal_launch_kernel(
     void* kernel,
     size_t dim,
@@ -1046,7 +1049,8 @@ WP_API bool wp_metal_launch_kernel(
     const void* args,
     size_t args_size,
     const int* pointer_offsets,
-    int pointer_count
+    int pointer_count,
+    int block_dim
 );
 
 }  // extern "C"

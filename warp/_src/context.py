@@ -3915,6 +3915,12 @@ class ModuleBuilder:
                 structs += codegen.codegen_struct(struct, device="metal")
                 visited_structs.add(struct.hash)
 
+        block_dim = self.options["block_dim"]
+
+        def uses_tiles(adj):
+            used = (*adj.args, *adj.variables, *(adj.return_var or ()))
+            return any(warp._src.types.is_tile(var.type) or warp._src.types.is_tile_stack(var.type) for var in used)
+
         # Each unit is [name in generated code, key, source, reason it cannot be built or None].
         functions = []
         for func in self.functions:
@@ -3923,6 +3929,9 @@ class ModuleBuilder:
                 reason = "uses wp.grad()"
             elif any(warp._src.types.is_reference(arg.type) for arg in func.adj.args):
                 reason = "has reference parameters"
+            elif block_dim > 1 and uses_tiles(func.adj):
+                # Only a kernel function declares threadgroup memory and receives the lane, see metal_builtin.h.
+                reason = "uses tiles in blocks of several threads"
             elif func.native_snippet is not None:
                 # The snippet is compiled as written. If Metal rejects it, the function is left out below.
                 func_source = codegen.codegen_snippet(
@@ -3962,6 +3971,8 @@ class ModuleBuilder:
             kernels.append([kernel.get_mangled_name(), kernel.key, kernel_source, reason])
 
         prefix = codegen.metal_module_header() + codegen.codegen_cast_macros + structs
+        if block_dim > 1:
+            prefix = f"#define WP_TILE_BLOCK_DIM {block_dim}\n" + prefix
 
         while True:
             # A unit that calls a function left out is left out too. Callees come before callers.
@@ -4554,6 +4565,7 @@ class Module:
         self.hashers = {}
         self.resolved_options = {}
         self._tid_extent_limits = {}
+        self._metal_block_dims = {}
 
         # LLVM executable modules are identified using strings.  Since it's possible for multiple
         # executable versions to be loaded at the same time, we need a way to ensure uniqueness.
@@ -4967,6 +4979,27 @@ class Module:
             self._cache_kernel_tid_extent_limit(kernel, block_dim)
 
         return self._tid_extent_limits[cache_key]
+
+    @synchronized(_codegen_lock)
+    def _get_metal_block_dim(self, kernel: Kernel, block_dim: int, max_threadgroup_bytes: int) -> int:
+        """Return the block dimension that a Metal launch asking for ``block_dim`` runs a kernel with.
+
+        That is ``block_dim`` if the threads of a block can cooperate on the kernel's tiles, and 1
+        otherwise, see :func:`warp._src.codegen.metal_kernel_cooperates`.
+
+        Held under ``_codegen_lock`` for the reason given in :meth:`_get_kernel_tid_extent_limit`.
+        """
+        self.get_module_hash(block_dim)
+        kernel.hash = self.hashers[block_dim].kernel_hashes[kernel]
+        cache_key = (block_dim, kernel.hash)
+
+        if cache_key not in self._metal_block_dims:
+            builder_options = self.resolved_options[block_dim] | {"output_arch": None}
+            kernel.adj.build(None, builder_options)
+            cooperates = warp._src.codegen.metal_kernel_cooperates(kernel.adj, max_threadgroup_bytes)
+            self._metal_block_dims[cache_key] = block_dim if cooperates else 1
+
+        return self._metal_block_dims[cache_key]
 
     def _snapshot_deterministic_metadata(
         self, block_dim: int, options: dict, rebuild: bool
@@ -5676,6 +5709,7 @@ class Module:
         self.hashers = {}
         self.resolved_options = {}
         self._tid_extent_limits = {}
+        self._metal_block_dims = {}
 
         # clear build failures
         self.failed_builds = {}
@@ -9164,6 +9198,8 @@ class Runtime:
             self.core.wp_metal_get_context.restype = ctypes.c_void_p
             self.core.wp_metal_device_name.argtypes = []
             self.core.wp_metal_device_name.restype = ctypes.c_char_p
+            self.core.wp_metal_max_threadgroup_memory.argtypes = []
+            self.core.wp_metal_max_threadgroup_memory.restype = ctypes.c_size_t
             self.core.wp_metal_alloc.argtypes = [ctypes.c_size_t]
             self.core.wp_metal_alloc.restype = ctypes.c_void_p
             self.core.wp_metal_free.argtypes = [ctypes.c_void_p]
@@ -9190,6 +9226,7 @@ class Runtime:
                 ctypes.c_void_p,
                 ctypes.c_size_t,
                 ctypes.POINTER(ctypes.c_int),
+                ctypes.c_int,
                 ctypes.c_int,
             ]
             self.core.wp_metal_launch_kernel.restype = ctypes.c_bool
@@ -11809,7 +11846,28 @@ def _build_cpu_args_structs(kernel, hooks, params, adjoint):
 _METAL_SYNCHRONOUS = os.environ.get("WARP_METAL_SYNCHRONOUS", "0") not in ("", "0")
 
 
-def _launch_metal(kernel, hooks, params, bounds, device):
+def _load_metal_kernel(kernel, device, block_dim):
+    """Load the module of a kernel for a Metal launch, and return it with the block dimension of the launch.
+
+    A launch that asks for blocks of several threads gets them if the threads can cooperate on the
+    kernel's tiles, which :func:`warp._src.codegen.metal_kernel_cooperates` checks and the build of the
+    module for that block dimension confirms. Any other launch runs with one thread in each block.
+    """
+    module = kernel.module
+    if block_dim is not None and block_dim > 1:
+        limit = runtime.core.wp_metal_max_threadgroup_memory()
+        if module._get_metal_block_dim(kernel, block_dim, limit) > 1:
+            module_exec = module.load(device, block_dim)
+            unsupported = module_exec.meta.get("metal_unsupported", {}) if module_exec else {}
+            if module_exec and module_exec.get_kernel_mangled_name(kernel) not in unsupported:
+                return module_exec, block_dim
+            # The kernel does not compile for blocks of several threads, which later launches need not try again.
+            module._metal_block_dims[(block_dim, kernel.hash)] = 1
+
+    return module.load(device, 1), 1
+
+
+def _launch_metal(kernel, hooks, params, bounds, device, block_dim):
     """Queue a kernel on the Metal device without waiting for it to run.
 
     The arguments are packed like those of a CPU launch. Array arguments carry host
@@ -11850,6 +11908,7 @@ def _launch_metal(kernel, hooks, params, bounds, device):
         ctypes.sizeof(args),
         pointer_offsets,
         len(pointer_offsets),
+        block_dim,
     ):
         raise RuntimeError(f"Error launching kernel '{kernel.key}' on device '{device}': {runtime.get_error_string()}")
 
@@ -12521,6 +12580,13 @@ class _ResolvedBlockDim(int):
     """Mark an already-resolved block dimension passed through internal replay paths."""
 
 
+class _TiledBlockDim(int):
+    """Mark the block dimension of a ``wp.launch_tiled()`` call that leaves the lane dimension to the launch.
+
+    A Metal launch knows its block dimension only once it knows the kernel, see ``_load_metal_kernel()``.
+    """
+
+
 def _resolve_launch_block_dim(device: Device, block_dim: int | None, *, enable_cpu_blocks: bool | None = None) -> int:
     """Resolve a requested launch block dimension for ``device``.
 
@@ -12538,7 +12604,8 @@ def _resolve_launch_block_dim(device: Device, block_dim: int | None, *, enable_c
         block_dim = 256
 
     if device.is_metal:
-        # Blocks have one thread on Metal, like CPU blocks by default: threads do not cooperate on tiles.
+        # Whether the threads of a block cooperate on tiles depends on the kernel, which the launch decides in
+        # _load_metal_kernel(). Without a kernel, blocks have one thread, like CPU blocks by default.
         return 1
 
     if not device.is_cpu:
@@ -12631,6 +12698,7 @@ def launch(
     else:
         device = runtime.get_device(device)
 
+    requested_block_dim = block_dim
     block_dim = _resolve_launch_block_dim(device, block_dim)
 
     # check function is a Kernel
@@ -12670,7 +12738,10 @@ def launch(
 
         # delay load modules, including new overload if needed
         try:
-            module_exec = kernel.module.load(device, block_dim)
+            if device.is_metal:
+                module_exec, block_dim = _load_metal_kernel(kernel, device, requested_block_dim)
+            else:
+                module_exec = kernel.module.load(device, block_dim)
         except Exception as error:
             _clear_error_frames(error)
             # this frame is still running, so drop its own reference
@@ -12679,6 +12750,11 @@ def launch(
 
         if not module_exec:
             return
+
+        if isinstance(requested_block_dim, _TiledBlockDim):
+            # the trailing lane dimension of wp.launch_tiled()
+            dim = (*dim, block_dim)
+            total_dim_size *= block_dim
 
         if not kernel.grid_stride and device.is_cuda:
             if max_blocks > 0:
@@ -12779,7 +12855,7 @@ def launch(
                 raise RuntimeError(
                     f"Error launching kernel '{kernel.key}': record_cmd is not supported on device '{device}'"
                 )
-            _launch_metal(kernel, hooks, params, bounds, device)
+            _launch_metal(kernel, hooks, params, bounds, device, block_dim)
 
         # run kernel
         elif device.is_cpu:
@@ -13058,17 +13134,21 @@ def launch_tiled(*args, **kwargs):
     else:
         device = runtime.get_device(kwargs.get("device", args[6] if len(args) > 6 else None))
 
-    # Resolve before adding the trailing lane dimension so non-positive requests
-    # append the effective block size rather than making the launch empty.
-    kwargs["block_dim"] = _resolve_launch_block_dim(device, kwargs["block_dim"])
-
     dim = _canonicalize_dim(kwargs["dim"])
 
     if len(dim) > 3:
         raise RuntimeError("wp.launch_tiled() requires a grid with fewer than 4 dimensions")
 
-    # add trailing dimension
-    kwargs["dim"] = [*dim, kwargs["block_dim"]]
+    if device.is_metal:
+        # The launch adds the trailing dimension, because the block size depends on the kernel.
+        kwargs["block_dim"] = _TiledBlockDim(max(kwargs["block_dim"] or 1, 1))
+    else:
+        # Resolve before adding the trailing lane dimension so non-positive requests
+        # append the effective block size rather than making the launch empty.
+        kwargs["block_dim"] = _resolve_launch_block_dim(device, kwargs["block_dim"])
+
+        # add trailing dimension
+        kwargs["dim"] = [*dim, kwargs["block_dim"]]
 
     # forward to original launch method
     try:

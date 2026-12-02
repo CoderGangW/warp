@@ -21,7 +21,7 @@ import threading
 import types
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from copy import copy as shallowcopy
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, NamedTuple, get_args, get_origin
@@ -8040,13 +8040,15 @@ cuda_external_constant_params_kernel_template_forward = """
 
 
 # Each GPU thread runs the kernel body once. The launch binds the bounds and the packed
-# arguments, whose array addresses it has already translated to GPU addresses.
+# arguments, whose array addresses it has already translated to GPU addresses. A block is a
+# threadgroup, so a thread's lane, which tile operations take, is its index in the group.
 metal_kernel_template_forward = """
 
 kernel void {name}_metal_kernel_forward(
     constant wp::launch_bounds_t<{launch_ndim}>* _wp_dim [[buffer(0)]],
     constant wp_args_{name}* _wp_args [[buffer(1)]],
-    uint _wp_thread [[thread_position_in_grid]])
+    uint _wp_thread [[thread_position_in_grid]],
+    uint _wp_lane [[thread_index_in_threadgroup]])
 {{
     const wp::launch_bounds_t<{launch_ndim}> dim = *_wp_dim;
     const size_t _idx = _wp_thread;
@@ -8180,6 +8182,135 @@ def metal_tile_function_calls(line: str) -> str:
         f"{indentation}WP_NO_UNROLL for (int _wp_i = 0; _wp_i < wp::tile_size({target}); ++_wp_i) "
         f"wp::tile_set({target}, _wp_i, {function}({elements}));"
     )
+
+
+_METAL_TILE_STATEMENT = re.compile(r"^(\s*)(?:(var_\w+) = )?wp::(tile\w*)((?:<.*?>)?)\((.*)\);$")
+
+
+def metal_threadgroup_storage(dtype, name: str, count: int | str) -> str:
+    """Declare memory that the threads of a block share, and a pointer ``name`` to its ``count`` values.
+
+    The memory is declared as words, because Metal cannot construct a vector or a matrix there.
+    """
+    ctype = Var.type_to_ctype(dtype)
+    return (
+        f"threadgroup ulong {name}_words[(({count}) * sizeof({ctype}) + 7) / 8]; "
+        f"threadgroup {ctype}* {name} = (threadgroup {ctype}*){name}_words;"
+    )
+
+
+def metal_reduced_tiles(adj) -> set[str]:
+    """Return the names of the variables of a kernel that hold the result of ``wp.tile_reduce()``."""
+    return set(re.findall(r"\b(var_\w+) = wp::tile_reduce\(", "\n".join(adj.blocks[0].body_forward)))
+
+
+def metal_cooperative_tile_call(line: str, tiles: Collection[str], reduced: Collection[str]) -> str:
+    """Rewrite a tile statement of a kernel whose blocks have several threads, which cooperate on tiles.
+
+    The tile functions of ``metal_builtin.h`` for such blocks take the lane of the calling thread first,
+    followed by the tile that the statement assigns, unless that tile is already an argument. For example,
+    ``x = wp::tile_load<...>(a, i);`` becomes ``wp::tile_load<...>(_wp_lane, x, a, i);``. A map becomes a
+    loop in which each thread sets its elements of the result.
+
+    In a reduction, each thread folds its elements and leaves the result in the threadgroup memory that
+    the kernel declares for the statement, where every thread then folds the results of all threads. Every
+    thread therefore holds the result, so reading its element is rewritten to a plain read, which is valid
+    where only some of the threads of a block read it.
+
+    Args:
+        line: A line of the forward body.
+        tiles: The names of the kernel's tile variables.
+        reduced: The names of the variables that hold the result of a reduction.
+    """
+    match = _METAL_TILE_STATEMENT.match(line)
+    if match is None:
+        return line
+
+    indentation, target, name, template_arguments, arguments = match.groups()
+    arguments = arguments.split(", ") if arguments else []
+    if name in ("tile_map", "tile_unary_map", "tile_binary_map"):
+        function, *operands = arguments
+        elements = ", ".join(f"wp::tile_operand({operand}, _wp_i)" for operand in operands)
+        return (
+            f"{indentation}{{ WP_NO_UNROLL for (int _wp_i = _wp_lane; _wp_i < wp::tile_size({target}); "
+            f"_wp_i += WP_TILE_BLOCK_DIM) wp::tile_set({target}, _wp_i, {function}({elements})); "
+            f"wp::tile_stored({target}); }}"
+        )
+
+    if name == "tile_reduce":
+        function, tile = arguments
+        size = f"wp::tile_size({tile})"
+        # The barrier at the end keeps the next run of the statement from storing over what a thread still reads.
+        return (
+            f"{indentation}{{ if ((int)_wp_lane < {size}) {{ auto _wp_part = wp::tile_operand({tile}, _wp_lane); "
+            f"WP_NO_UNROLL for (int _wp_i = _wp_lane + WP_TILE_BLOCK_DIM; _wp_i < {size}; _wp_i += WP_TILE_BLOCK_DIM) "
+            f"_wp_part = {function}(_wp_part, wp::tile_operand({tile}, _wp_i)); "
+            f"{target}_parts[_wp_lane] = _wp_part; }} wp::tile_sync(); "
+            f"auto _wp_value = {target}_parts[0]; "
+            f"WP_NO_UNROLL for (int _wp_i = 1; _wp_i < WP_TILE_BLOCK_DIM && _wp_i < {size}; ++_wp_i) "
+            f"_wp_value = {function}(_wp_value, {target}_parts[_wp_i]); "
+            f"wp::tile_set({target}, 0, _wp_value); wp::tile_sync(); }}"
+        )
+
+    if name == "tile_extract" and arguments[0] in reduced:
+        return f"{indentation}{target} = wp::tile_get({', '.join(arguments)});"
+
+    assigns_tile = target in tiles
+    if assigns_tile and target not in arguments:
+        arguments.insert(0, target)
+    call = f"wp::{name}{template_arguments}({', '.join(['_wp_lane', *arguments])});"
+    return f"{indentation}{call}" if target is None or assigns_tile else f"{indentation}{target} = {call}"
+
+
+@functools.cache
+def _metal_cooperative_tile_functions() -> frozenset[str]:
+    """Return the names of the tile functions that ``metal_builtin.h`` has for blocks of several threads."""
+    section = metal_module_header().partition("#else  // WP_TILE_BLOCK_DIM > 1")[2]
+    section = section.partition("#endif  // WP_TILE_BLOCK_DIM")[0]
+    return frozenset(re.findall(r"\b(tile\w*)\(", re.sub(r"//.*", "", section)))
+
+
+def metal_kernel_cooperates(adj, max_threadgroup_bytes: int) -> builtins.bool:
+    """Return whether the threads of a block can cooperate on the tiles of a kernel on a Metal device.
+
+    They can if the kernel has tiles, the tile functions that it calls have a version for blocks of several
+    threads, its shared tiles and the parts of its reductions fit in the memory of a threadgroup, and no
+    function that it calls takes, returns, or creates a tile, because only a kernel function can declare
+    threadgroup memory and receives the lane. A kernel that passes this check can still fail to compile
+    for such blocks, for example because a function takes a shared tile where the kernel has a register
+    tile.
+
+    Args:
+        adj: The kernel's adjoint, built for the block dimension in question.
+        max_threadgroup_bytes: The threadgroup memory that the device gives a kernel.
+    """
+    if not any(is_tile(var.type) for var in adj.variables):
+        return False
+
+    body = "\n".join(adj.blocks[0].body_forward)
+    written_out = {"tile_map", "tile_unary_map", "tile_binary_map", "tile_reduce"}
+    # the names that end in _t are the tile types among the template arguments
+    functions = {name for name in re.findall(r"\bwp::(tile\w*)[<(]", body) if not name.endswith("_t")}
+    if not functions <= _metal_cooperative_tile_functions() | written_out:
+        return False
+
+    # A thread reads an element on its own only from a tile that the block shares or that every thread holds.
+    variables = {var.emit(): var for var in adj.variables}
+    reduced = metal_reduced_tiles(adj)
+    for tile in re.findall(r"\bwp::tile_extract\((var_\w+)", body):
+        if tile not in reduced and variables[tile].type.storage != "shared":
+            return False
+
+    part_bytes = sum(type_size_in_bytes(variables[tile].type.dtype) for tile in reduced)
+    if adj.get_own_required_shared() + part_bytes * adj.builder_options["block_dim"] > max_threadgroup_bytes:
+        return False
+
+    for function in adj.called_user_functions:
+        callee = function.adj
+        returned = callee.return_var or ()
+        if any(is_tile(var.type) or is_tile_stack(var.type) for var in (*callee.args, *callee.variables, *returned)):
+            return False
+    return True
 
 
 def metal_structured_loops(lines: list[str]) -> list[str]:
@@ -8756,7 +8887,7 @@ def codegen_struct(struct, device="cpu", indent_size=4, include_tile_helpers=Fal
     )
 
 
-def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=False):
+def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=False, metal_cooperative=False):
     if device in ("cpu", "metal"):
         indent = 4
     elif device == "cuda":
@@ -8784,9 +8915,17 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
     lines += ["// primal vars\n"]
 
     address_spaces = metal_reference_address_spaces(adj) if device == "metal" else {}
+    reduced = metal_reduced_tiles(adj) if metal_cooperative else ()
 
     for var in adj.variables:
-        if is_tile(var.type):
+        if var.emit() in reduced:
+            # Where each thread of a block leaves its part of the reduction for the others.
+            lines += [metal_threadgroup_storage(var.type.dtype, f"{var.emit()}_parts", "WP_TILE_BLOCK_DIM") + "\n"]
+        if is_tile(var.type) and metal_cooperative and var.type.storage == "shared" and var.type.owner:
+            # The threads of a block share the tile, whose storage only the kernel function can declare.
+            storage = metal_threadgroup_storage(var.type.dtype, f"{var.emit()}_data", var.type.size)
+            lines += [f"{storage} {var.ctype()} {var.emit()} = {var.ctype()}({var.emit()}_data);\n"]
+        elif is_tile(var.type):
             lines += [f"{var.ctype()} {var.emit()} = {var.type.cinit(requires_grad=False)};\n"]
         elif is_tile_stack(var.type):
             lines += [f"{var.ctype()} {var.emit()} = {var.type.cinit()};\n"]
@@ -8812,9 +8951,12 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
 
     body_forward = adj.blocks[0].body_forward
     if device == "metal":
-        body_forward = [
-            metal_tile_function_calls(metal_element_accessors(line)) for line in metal_structured_loops(body_forward)
-        ]
+        body_forward = [metal_element_accessors(line) for line in metal_structured_loops(body_forward)]
+        if metal_cooperative:
+            tiles = {var.emit() for var in adj.variables if is_tile(var.type)}
+            body_forward = [metal_cooperative_tile_call(line, tiles, reduced) for line in body_forward]
+        else:
+            body_forward = [metal_tile_function_calls(line) for line in body_forward]
 
     for f in body_forward:
         if grid_stride and func_type == "kernel" and device == "cuda" and f.lstrip().startswith("return;"):
@@ -9427,6 +9569,7 @@ def codegen_kernel(kernel, device, options):
         func_type=forward_func_type,
         device=device,
         grid_stride=kernel.grid_stride and not is_external_constant_params_entry,
+        metal_cooperative=device == "metal" and options["block_dim"] > 1,
     )
     template_fmt_args.update(
         {
