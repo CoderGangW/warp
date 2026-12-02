@@ -9,16 +9,18 @@ simulation stacks built on Warp, such as MuJoCo Warp and mjlab, cannot use the G
 machines many developers work on.
 
 The Metal backend adds a `"metal"` device that compiles kernels to Metal Shading Language (MSL)
-and runs them on the Apple GPU. It is built in stages. This document covers the first nine:
+and runs them on the Apple GPU. It is built in stages. This document covers the first ten:
 the first runs kernels over scalars end to end, the second adds vectors, matrices, quaternions,
 and structs, which is most of what MuJoCo Warp's kernels use, the third adds tiles and native
 snippets, which lets a whole MuJoCo Warp simulation step run on the device, the fourth stops
 launches from waiting for the GPU, the fifth shares arrays with PyTorch, which lets mjlab
 train a policy with its simulation on the device, the sixth reuses the memory of freed
 arrays, the seventh has the GPU fill and copy arrays and run launches in smaller
-threadgroups, the eighth has the threads of a block work on a tile together, and the ninth
-records the launches of a simulation step as a graph and replays them. It also records the
-analysis of Warp's code generator that the later stages build on.
+threadgroups, the eighth has the threads of a block work on a tile together, the ninth
+records the launches of a simulation step as a graph and replays them, and the tenth divides
+the factorization of a matrix evenly among the threads of a block and keeps tiles out of
+threadgroup memory where the threads can hold them. It also records the analysis of Warp's
+code generator that the later stages build on.
 
 ## Requirements
 
@@ -64,7 +66,7 @@ The Metal backend adds a `"metal"` case at each point where steps 2 to 4 branch 
 | Loops | `codegen_func_forward()` | `goto` between labels | `metal_structured_loops()` rewrites them |
 | Element accessors | `codegen_func_forward()` | Methods such as `.component_ref()` | `metal_element_accessors()` turns them into functions |
 | Tile operations that take a function | `codegen_func_forward()` | Calls that wrap the function in a lambda | `metal_tile_function_calls()` writes them as loops, see [Tiles](#tiles) |
-| Tile statements in blocks of several threads | `codegen_func_forward()` | As emitted | `metal_cooperative_tile_call()` passes the lane and the tile that is assigned, and the kernel declares threadgroup memory, see [Tiles](#tiles) |
+| Tile statements in blocks of several threads | `codegen_func_forward()` | As emitted | `metal_cooperative_tile_call()` passes the lane and the tile that is assigned, and the kernel declares threadgroup memory for the shared tiles that `metal_thread_tiles()` does not leave to the threads, see [Tiles](#tiles) |
 | Function wrapper | `codegen_func()` | CPU or CUDA template | CPU template, `thread` on output references, forward only |
 | Native snippets | `codegen_snippet()` | The snippet as written | `metal_native_snippet()` replaces type spellings, see [Native snippets](#native-snippets) |
 | Block size of a launch | `_resolve_launch_block_dim()` | Requested size (CUDA), 1 by default (CPU) | `_load_metal_kernel()`: the requested size if the threads can cooperate on the kernel's tiles, and 1 otherwise |
@@ -357,6 +359,18 @@ that it owns. `metal_threadgroup_storage()` writes it as an array of 64-bit word
 typed pointer to it, because Metal does not construct a vector or a matrix in threadgroup
 memory, which a declaration of an array of them asks for.
 
+Threadgroup memory costs time, see [what larger blocks gain](#tiles) below, so a shared tile
+gets it only if a statement needs the tile shared. `metal_thread_tiles()` picks the shared
+tiles whose statements are all tile functions in which a thread reads and stores only its own
+elements: construction, loads, stores, maps, reductions, `+=`, the product with a scalar, and
+the gather, for the tile that it fills and for its tile of indices. The kernel declares such a
+tile as a register tile, and the functions, which are templates over the kind of tile, work on
+it unchanged. The tile of indices of `wp.tile_load_indexed()` is the case that matters, because
+Warp places it in shared storage whatever the kernel asks for, and it is as large as the tile
+that it gathers. The functions are listed by name in `_METAL_THREAD_TILE_FUNCTIONS`. A function
+that is missing there only keeps its tiles shared, where a wrong entry would let a thread read
+an element that another thread holds.
+
 The operations divide their work among the threads as follows:
 
 - **Element by element**, for loads, stores, maps, `+=`, and `wp.tile_matmul()`: each thread
@@ -369,10 +383,17 @@ The operations divide their work among the threads as follows:
   MuJoCo Warp reads it that way, in the one thread of each block that writes the output. The
   order of the operations is fixed, and it is that of the CPU when the tile has no more
   elements than the block has threads.
-- **Cholesky factorization**: step `j` fills in column `j` of the factor. Each thread computes
-  it for its rows from the columns before, and the thread of row `j + 1`, whose row is
-  complete with that element, also computes the diagonal element of that row. The barrier that
-  ends the step lets the next one read them.
+- **Cholesky factorization**: step `j` completes column `j` of the factor. Each thread divides
+  the elements of the column in its rows by the square root of the diagonal element. After a
+  barrier, the threads subtract the products of the elements of that column from the columns
+  that are left. They count through the elements that are left, row by row, and a thread takes
+  those whose number leaves its lane as the remainder of a division by the block size, so a
+  step keeps every thread of the block busy however few rows are left. The row of element `t`
+  follows from the square root of `8 t + 1`, with one comparison in case the root comes out
+  just below a whole number. The square root of the diagonal element is stored after the
+  barrier, because every thread reads the element before it. The threads of a block of more
+  than 32 do not all run in step with each other, so one of them would otherwise read the root
+  in place of the element.
 - **Cholesky solve**: forward and back substitution go through the columns of the factor in
   the same way. A step subtracts the term of the element that was solved last from the
   elements that are still open, each thread for its rows.
@@ -393,8 +414,8 @@ accepts the kernel:
 - the kernel has tiles,
 - each tile function that it calls has a version for larger blocks,
 - it reads single elements only from shared tiles and from the results of reductions,
-- its shared tiles and the parts of its reductions fit in the threadgroup memory of the
-  device, 32 KiB on the Apple M3 Max, and
+- the shared tiles that it keeps in threadgroup memory and the parts of its reductions fit
+  there, in 32 KiB on the Apple M3 Max, and
 - no function that it calls takes, returns, or creates a tile.
 
 The module is then built for that block size, and the kernel has to compile in it. One that
@@ -423,7 +444,7 @@ kernel that builds a tile from the values of its threads with `wp.tile()`.
 thread, which runs serial code far slower than a CPU core does, and that time hardly depends
 on the number of blocks until they fill the GPU. The times below are those of launches that a
 simulation step makes, repeated on their own without a wait in between, with one thread in
-each block and with the block size that MuJoCo Warp asks for:
+each block and with the block size that MuJoCo Warp asks for, as the eighth stage left them:
 
 | Kernel | Blocks | One thread | Block size | Cooperating |
 | --- | --- | --- | --- | --- |
@@ -442,12 +463,32 @@ Timed in the step by waiting for the GPU before and after its launches, it went 
 
 The gain shrinks as the launch grows. With a few hundred blocks the GPU has cores to spare,
 and the threads of a block work at the same time for free. With 4,096 blocks of 32 threads
-the GPU is full, and the time follows the arithmetic and the barriers of all blocks. There the
-factorization is the largest part: 1.1 ms of the 1.6 ms of the 35x35 kernel, against 0.2 ms
-for the gather and the store of the factor, measured by leaving parts of the kernel out. Its
-time grows with the size of the matrix between the square and the cube: with its load and
-store it takes 0.2 ms at 20 rows, 0.4 ms at 28, and 0.7 ms at 35, see
-[Later stages](#later-stages).
+the GPU is full, and the time follows the arithmetic and the barriers of all blocks, and the
+threadgroup memory that the kernel declares.
+
+The 35x35 kernel shows both. Of its 1.6 ms, the factorization of the eighth stage was 1.1 ms,
+measured by leaving parts of the kernel out, because its steps kept ever fewer threads busy,
+see [Alternatives Considered](#alternatives-considered). The kernel also declared 10.1 KB of
+threadgroup memory, half of it for its tile of indices. A kernel written after it, in 4,096
+blocks of 32 threads, went from 1.67 to 1.06 ms with the factorization of the tenth stage, and
+to 0.62 ms with the indices kept by the threads as well. The launches of a simulation step,
+repeated on their own in pairs with the code of the ninth stage, went from 1.6 ms to between
+0.6 and 0.7 ms for the 35x35 kernel, and from 0.25 to 0.18 ms for the 20x20 kernel of the
+MicroDuck. In blocks of 64 threads the 35x35 kernel takes 0.6 ms for 4,096 blocks, and 0.12 ms
+for 256 against 0.2 ms in blocks of 32.
+
+**Threadgroup memory.** The more of it a kernel declares, the longer a launch of many blocks
+takes, whether the kernel uses the memory or not. A kernel written in MSL by hand that factors
+a 35x35 matrix in each of 4,096 blocks of 32 threads takes 0.34 ms with the 4.9 KB of the
+matrix in threadgroup memory. With another 4.9 KB declared, of which one thread stores one
+element, it takes 0.62 ms, with another 19.6 KB 1.59 ms, and with another 27.6 KB 2.37 ms. For
+64 blocks the added memory changes nothing, and for 256 blocks another 19.6 KB takes the
+kernel from 0.05 to 0.13 ms. The times fit a GPU that runs as many threadgroups at a time as
+about 2.5 MB of threadgroup memory hold, 512 with 4.9 KB each and 100 with 24.5 KB. That is
+an inference from these times and not a documented limit. It is the reason for
+`metal_thread_tiles()`, with which the 35x35 kernel declares 5.2 KB. It would also explain
+what blocks of 64 threads gain for that kernel, since a block then brings twice the threads
+to the same memory.
 
 ### Native snippets
 
@@ -489,6 +530,9 @@ a patch to its simulation class, which is kept outside this repository:
 - **Sensing on the CPU.** Ray casts need a BVH, which the device does not have. The patch
   makes CPU arrays over the memory of the model and data arrays, and runs the BVH refit and the
   ray casts as CPU kernels on them, in place.
+- **Larger blocks for larger systems.** MuJoCo Warp launches its Cholesky kernels in blocks
+  of 32 threads. For a model with more than 32 degrees of freedom the patch sets 64 in the
+  `block_dim` of the model, see [Testing Strategy](#testing-strategy).
 
 ### GPU compiler defects
 
@@ -673,9 +717,13 @@ element into its offset with a division and a remainder by the number of columns
 row and the column to the accessors of the factorization changed its time by less than the
 runs vary, so the accessors keep one index.
 
-**A block size other than the requested one.** Blocks of 16, 32, and 64 threads take the same
-time for the 20x20 systems of the MicroDuck solver, within the variation of the runs, so the
-request is taken as it is.
+**A block size other than the requested one.** The size that is fastest depends on the kernel
+and on its tiles. The 35x35 systems of the Unitree G1 are factored and solved in less time in
+blocks of 64 threads than in the 32 that MuJoCo Warp asks for, see [Tiles](#tiles), while the
+hand-written kernel factors a 20x20 matrix in 0.071 ms in blocks of 32 and in 0.085 ms in
+blocks of 64. A kernel can also depend on the size that it asked for, which `wp.block_dim()` returns.
+The request is therefore taken as it is, and the program that launches chooses, as the patch
+to mjlab does, see [PyTorch and mjlab](#pytorch-and-mjlab).
 
 **The largest threadgroup for every launch.** Apple's sample for calculations on a GPU does
 this, and it schedules the fewest groups. It is the slowest size for launches of a few
@@ -688,7 +736,40 @@ launch of a million threads, which is not worth a rule that needs tuning for eac
 
 **Tiles in device memory.** Keeping tile storage in a scratch buffer would also avoid the
 first compiler defect, since it does not occur there. It needs a per-thread allocation that
-every tiled launch sizes and binds, where the loop pragma is one macro.
+every tiled launch sizes and binds, where the loop pragma is one macro. For the shared tiles
+of blocks of several threads it would take the place of threadgroup memory, whose cost the
+tenth stage measured, see [Tiles](#tiles). The hand-written kernel of that stage factors a
+35x35 matrix in each of 4,096 blocks of 32 threads in 0.27 ms with the matrix in a device
+buffer, against 0.34 ms in threadgroup memory. In blocks of 64 threads the buffer gains
+nothing, with 0.28 ms against 0.26 ms. The buffer grows with the launch, to 20 MB for those
+matrices, and every launch would have to size and bind it. The tenth stage moves only the
+tiles that a thread can keep to itself, which needs no memory outside the kernel.
+
+**A factorization that computes each column from the columns before it.** The eighth stage
+factored this way. Step `j` computed column `j`, each thread a sum of `j` products for each of
+its rows, and the thread of row `j + 1` a second sum for the diagonal element of that row. The
+rows up to `j` are complete, so their threads wait, more of them with every step, and the
+block waits for the thread with the two sums. Written in MSL by hand, a kernel that factors a
+35x35 matrix in each of 4,096 blocks of 32 threads takes 0.62 ms this way, 0.39 ms with the
+second sum folded into the first, and 0.34 ms with the steps that [Tiles](#tiles) describes,
+0.10 ms of which are the load and the store of the matrix. The folded sums gain little from
+more threads, because a row has one thread however large the block is: in blocks of 64
+threads they take 0.37 ms against 0.26 ms. They are slightly ahead for 35x35 matrices in
+blocks of 16 threads, with 0.52 ms against 0.55 ms, and for 20x20 matrices in blocks of 64,
+with 0.081 ms against 0.085 ms.
+
+**Square roots at the end of the factorization.** A step can leave its column as it is and
+divide the products by the diagonal element instead, and one pass at the end scales the
+columns. A step is then a single phase with one barrier. In the hand-written kernel this
+takes the same time in blocks of 32 threads, which MuJoCo Warp asks for, 2% less in blocks of
+64, and 7% less in blocks of 128, with factors of the same accuracy. The steps stayed the
+plain ones for a gain that small.
+
+**The place of an element without a square root.** A thread could step from each of its
+elements to the next and carry the row and the column along. A step of the block size can
+cross several short rows, so this needs a loop, and the hand-written kernel takes 0.49 ms
+with it against 0.34 ms. Folding the triangle into a rectangle, whose rows have one length,
+needs a division and a remainder in place of the root and takes 0.42 ms.
 
 **Inlining every generated function.** This removes out-of-line calls altogether. The collision
 kernels of MuJoCo Warp call large functions from many places, and with all of them inlined the
@@ -786,8 +867,8 @@ kernel whose threads cannot cooperate on its tiles, which then runs with one thr
 block and computes the same, see [Tiles](#tiles): a kernel that uses `wp.tile_sort()`,
 `wp.tile_scan_inclusive()`, `wp.tile_scatter_masked()`, `wp.tile_assign()`, or
 `wp.tile_diag_add()`, that reads single elements of a register tile other than the result of
-a reduction, that calls a function which creates a tile, or whose shared tiles exceed the
-threadgroup memory of the device.
+a reduction, that calls a function which creates a tile, or whose shared tiles, apart from
+those that its threads keep, exceed the threadgroup memory of the device.
 
 The device is not listed by `wp.get_devices()` and is never the default device, so existing
 programs and the test suite are unaffected until the backend covers more of Warp.
@@ -957,14 +1038,51 @@ the device still hands the GPU a few hundred small commands for each physics ste
 it about 2 ms for one environment of either task, where the CPU runs such a kernel in a
 microsecond or two.
 
+For the tenth stage the factorization and the solve also run in blocks of 64 threads. The
+threads of such a block do not all run in step with each other, and a draft of the
+factorization that stored the root of a diagonal element while other threads still read the
+element gave wrong factors only there. The gather runs a second time with a tile of 5,000
+elements, which fits in threadgroup memory only if the threads keep its indices, and its
+kernel records the block size. The kernel with the 96x96 tile now stores the transpose of the
+tile, which a block has to share, and records that it runs with one thread in each block: a
+tile that is only loaded and stored no longer needs threadgroup memory.
+
+The whole steps of MuJoCo Warp for the humanoid and the observations of the two mjlab tasks,
+with 1, 3, and 16 environments, were compared with the CPU as for the earlier stages and
+differ by the same amounts.
+
+The stage was timed in pairs of runs that differ only in it. The other run compiles its
+kernels with the `metal_builtin.h` of the ninth stage and keeps every shared tile in
+threadgroup memory. Without the stage an environment step of the Unitree G1 task took 1.24 to
+1.31 times as long for 4,096 environments, in six pairs, 1.14 to 1.25 times as long for 1,024,
+1.08 to 1.19 times as long for 64 and 256, and 1.03 to 1.16 times as long for 1 and 16. The
+MicroDuck task took between 1.00 and 1.03 times as long for 4,096 environments, in five pairs.
+Its systems have 20 rows, which the factorization of the ninth stage also handled in little
+time, and for fewer environments its runs vary by more than the stage changes. PPO training of
+that task with 4,096 environments ran at about 22,600 steps per second, and at 20,500 and
+22,600 in the two runs without the stage.
+
+Blocks of 64 threads for the Cholesky kernels, which is a setting of MuJoCo Warp's model and
+not of Warp, take another 4 to 7% off the Unitree G1 step with 4,096 environments and nothing
+that shows with 1,024 or fewer. For the 20x20 systems of the MicroDuck they add 3% to the step
+with 4,096 environments. The patch to mjlab therefore asks for them on the device for models
+with more than 32 degrees of freedom. With them the step of the ninth stage took 1.28 to 1.38
+times as long for 4,096 Unitree G1 environments.
+
+These runs shared the machine with other applications, and the same code steps fewer
+environments per second in them than in the runs of the ninth stage: the Unitree G1 task with
+4,096 environments between 52,400 and 59,900, against 40,900 to 44,500 in the paired runs
+without the stage, which had measured 46,200 before, and the MicroDuck task between 25,500 and
+26,900, against 24,700 to 26,300.
+
 ## Later stages
 
 - **Tile kernels.** The tile functions that have no version for blocks of several threads, of
   which MuJoCo Warp uses `wp.tile_sort()` and `wp.tile_scatter_masked()` in kernels that take
-  little of a step, and tiles in user functions. In the factorization, a step keeps each row
-  busy for as long as the columns before it are, while the threads whose rows are complete
-  wait. Updating the rest of the matrix in each step instead would spread the same arithmetic
-  evenly over the threads, which matters for systems as large as the 35x35 of the Unitree G1.
+  little of a step, and tiles in user functions. The tiles that a factorization or a matrix
+  product reads across threads stay in threadgroup memory, which slows a launch of many
+  blocks down, see [Tiles](#tiles) and the tiles in device memory under
+  [Alternatives Considered](#alternatives-considered).
 - **Graphs.** Launching a graph encodes every command again. An indirect command buffer
   could keep the encoding, and a native loop could give graphs the conditions of
   `wp.capture_while()`, see [Alternatives Considered](#alternatives-considered). Copies of
