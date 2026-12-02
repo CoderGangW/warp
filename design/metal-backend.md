@@ -9,15 +9,16 @@ simulation stacks built on Warp, such as MuJoCo Warp and mjlab, cannot use the G
 machines many developers work on.
 
 The Metal backend adds a `"metal"` device that compiles kernels to Metal Shading Language (MSL)
-and runs them on the Apple GPU. It is built in stages. This document covers the first eight:
+and runs them on the Apple GPU. It is built in stages. This document covers the first nine:
 the first runs kernels over scalars end to end, the second adds vectors, matrices, quaternions,
 and structs, which is most of what MuJoCo Warp's kernels use, the third adds tiles and native
 snippets, which lets a whole MuJoCo Warp simulation step run on the device, the fourth stops
 launches from waiting for the GPU, the fifth shares arrays with PyTorch, which lets mjlab
 train a policy with its simulation on the device, the sixth reuses the memory of freed
 arrays, the seventh has the GPU fill and copy arrays and run launches in smaller
-threadgroups, and the eighth has the threads of a block work on a tile together. It also
-records the analysis of Warp's code generator that the later stages build on.
+threadgroups, the eighth has the threads of a block work on a tile together, and the ninth
+records the launches of a simulation step as a graph and replays them. It also records the
+analysis of Warp's code generator that the later stages build on.
 
 ## Requirements
 
@@ -34,7 +35,7 @@ records the analysis of Warp's code generator that the later stages build on.
 | R9  | `mjw.step()` of MuJoCo Warp runs on the device and follows the CPU trajectory | Must | Humanoid and Unitree G1 models |
 | R10 | An mjlab task trains with its simulation on the device | Must | Unitree G1 velocity task, with a patch to mjlab, see [PyTorch and mjlab](#pytorch-and-mjlab) |
 
-**Non-goals** so far: reverse-mode differentiation, acceleration structures, and graph capture.
+**Non-goals** so far: reverse-mode differentiation and acceleration structures.
 
 ## Design
 
@@ -167,12 +168,15 @@ therefore encodes them into the command buffer, in order with the launches, and 
 - `wp.copy()` between contiguous arrays of the device, which `wp.clone()` goes through,
   becomes a blit copy.
 
-Metal documents its fills and copies for whole 4-byte words on macOS. The host does what
-remains after it has waited: ranges that are not whole words, fills whose pattern is longer
-than the 4,096 bytes that a command takes inline, and copies between overlapping ranges of one
-buffer, for which the host's `memmove()` gives the defined result. In practice the host is
-left with arrays of 8- and 16-bit elements whose size is not a multiple of four bytes, and
-with views into such arrays that start inside a word.
+Metal documents its fills and copies for whole 4-byte words on macOS. Arrays of 8- and 16-bit
+elements whose size is not a multiple of four bytes, and views into such arrays that start
+inside a word, are ranges of another kind. A fill of such a range runs a second kernel, which
+writes the pattern byte by byte. The host filled these ranges until the ninth stage, when a
+graph had to record them: MuJoCo Warp 4.0.1 zeroes arrays of one `bool` for each world in every
+step, which is not whole words unless the worlds are a multiple of four. The host does what
+remains after it has waited: fills whose value is longer than the 4,096 bytes that a command
+takes inline, copies of ranges that are not whole words, and copies between overlapping
+ranges of one buffer, for which the host's `memmove()` gives the defined result.
 
 **Threadgroups.** Metal runs the threads of a launch in threadgroups, and the launch chooses
 how many threads form one. A launch whose blocks have several threads makes each block a
@@ -198,6 +202,66 @@ array for as long as the GPU needs it.
 
 **Errors.** A command buffer that fails reports it when it completes. The first such error is
 kept and raised by the next synchronization, which may be in a later, unrelated host operation.
+
+### Graph capture
+
+A launch costs Python time before it reaches the GPU: `wp.launch()` checks the arguments, packs
+them into a struct, and looks up the kernel for the device. A simulation step issues the same
+few hundred launches every time, with the same arrays, so that work can be done once.
+`wp.capture_begin()`, `wp.capture_end()`, `wp.capture_launch()`, and `wp.ScopedCapture` do
+that on the device, as they do on the CPU and on CUDA devices.
+
+**What a graph holds.** The native launch, the fills, and the copies each build a command:
+the pipeline, the thread counts, the bytes of the launch bounds and of the arguments with the
+GPU addresses already in place, and the buffers that the command uses. Outside a capture the
+command is encoded into the command buffer at once. During a capture it is appended to the
+graph instead, and nothing runs, which is what a capture means on the other devices too.
+`wp.capture_launch()` encodes the commands of the graph in order through the function that
+encodes a single launch, so the batching of [Launch](#launch) applies to them unchanged and
+the call returns without waiting. Kernel arguments are fixed when they are recorded, scalars
+and array addresses alike, as in a CUDA graph.
+
+**What it saves.** A physics step of the MicroDuck task is 303 launches, 27 fills, and 3
+copies. Issued through Python it takes 6.9 ms for one environment, and as a graph 2.0 to
+2.6 ms, of which encoding the commands is 0.35 ms: the rest is the GPU running 333 small
+commands. With 4,096 environments both take about 16 ms, because the GPU is busy throughout
+and the Python work overlaps with it. Two variations of the launch were timed and dropped.
+Committing a whole graph as one command buffer was slower for one environment, a median of
+7.3 ms, and no faster for more. Declaring each buffer once in a compute pass, instead of with
+every command that uses it, made no difference that could be measured.
+
+**Memory.** Every command holds its buffers, so launching a graph never touches memory that
+was returned to the system. That alone is not enough for the arrays that a capture makes,
+such as the temporary arrays of a simulation step: when such an array is freed, the allocator
+would hand its buffer to the next array of that size, and the graph would overwrite that
+array with every launch. A buffer that is allocated during a capture therefore belongs to the
+graph: when its array is freed, the allocator passes the buffer to the graph, and takes it
+back when the graph is destroyed. Arrays that existed before the capture are the caller's to
+keep alive for as long as the graph is launched, as with CUDA graphs.
+
+A graph so keeps the temporary arrays of its capture for itself, where calls that are not
+recorded share the idle buffers of the allocator. The temporary arrays of a physics step for
+4,096 MicroDuck environments are 2.6 GB. mjlab records one graph of a step and one of the
+forward computation, which hold 5.2 GB between them, twice what the two calls left idle when
+they were issued directly. For the Unitree G1 task the graphs hold 181 MB against 94 MB.
+
+**What a capture rejects.** A graph holds only what the GPU does, and what it records has not
+run when the capture ends. Host code would therefore read memory that the recorded kernels
+have yet to write, and what the host does itself would happen once, at capture time, and be
+missing from every launch of the graph. Each of these raises an error during a capture
+instead:
+
+- Host operations on arrays of the device. They all pass through
+  `_synchronize_host_memory()`, which raises, as `wp.synchronize_device()` does on a CUDA
+  device that is capturing.
+- The fills and copies that the host does, see [Launch](#launch).
+- `wp.capture_if()` and `wp.capture_while()`, which read their condition on the host. Outside
+  a capture, both accept a graph as a branch or a loop body and launch it from the host.
+- `wp.capture_launch()`, as on the other devices.
+- `apic=True`, which asks for a graph that `wp.capture_save()` can write to a file.
+
+A capture is a state of the device, so launches from every thread are recorded while it is
+active, and only one capture can be active.
 
 ### Constraints of Metal Shading Language
 
@@ -412,14 +476,16 @@ a patch to its simulation class, which is kept outside this repository:
 - **Two devices.** mjlab uses one device name for PyTorch and for Warp. A setting names the
   Warp device separately, so that the tensors stay on `"cpu"` while the simulation runs on
   `"metal"`.
-- **No graph capture.** mjlab captures a step as a graph and replays it, also on the CPU. On
-  Metal it calls the step directly, and the batching of [Launch](#launch) groups the launches.
+- **Graphs.** mjlab captures a step, a forward pass, and a reset as graphs and replays them,
+  and the patch lets it do so on the device, see [Graph capture](#graph-capture). The graph of
+  the sensing kernels is left out, because they run on the CPU.
 - **Waiting after simulation calls.** Each call that launches kernels, such as a step or a
   reset, ends with `wp.synchronize_device()`, so that the tensors are settled whenever mjlab's
   own code runs.
 - **A fixed number of solver iterations.** MuJoCo Warp's solver ends early through
-  `wp.capture_while()`, which without a graph reads a flag on the host, and so waits, in every
-  iteration. Its other mode runs all iterations and skips the worlds that have converged.
+  `wp.capture_while()`, which reads a flag on the host, and so waits, in every iteration, and
+  which a graph on the device cannot record. Its other mode runs all iterations and skips the
+  worlds that have converged.
 - **Sensing on the CPU.** Ray casts need a BVH, which the device does not have. The patch
   makes CPU arrays over the memory of the model and data arrays, and runs the BVH refit and the
   ray casts as CPU kernels on them, in place.
@@ -636,10 +702,31 @@ The tensors that mjlab computes on between steps are also small, a few hundred v
 world, which the CPU handles without the per-operation cost of a GPU. Importing a buffer that
 PyTorch did not allocate was not tried.
 
-**Graph capture for mjlab.** Recording the launches of a step and replaying them natively would
-remove the Python cost of each launch, which is what mjlab uses capture for on the CPU. It is
-the larger change, and the batching already gives the GPU one command buffer per group of
-launches, so it is left for a later stage.
+**Warp's operation stream for graphs.** A CPU capture records into the operation stream of
+API Capture, which can also be saved to a file and loaded in another process. That stream
+names kernels by key and module hash and describes arrays as regions to relocate, and replaying
+it on the device would need an executor that resolves both for Metal. A graph of the device is
+only ever launched in the process that captured it, where the pipeline objects and GPU
+addresses are at hand, so it keeps those. Saving a graph is not supported.
+
+**Running the kernels while they are recorded.** A capture that also runs what it records
+would let host code read arrays during the capture. It would also make the device differ from
+the CPU and CUDA devices, where a capture runs nothing, in programs that are otherwise the
+same: mjlab captures its graphs once when a simulation is created, and would start one step
+ahead.
+
+**An indirect command buffer.** Metal can encode compute commands into a buffer once and
+execute them again later, which would remove the encoding of a launch as well. It needs
+pipelines that are compiled for it, arguments in buffers instead of inline, and barriers to
+keep the order of commands that it would otherwise run concurrently. Encoding again from the
+recorded commands needed no change to how kernels are compiled or launched, and it is a sixth
+of the time that a graph of a physics step takes for one environment, less for more.
+
+**Loops and branches in a graph.** The condition of `wp.capture_while()` lives in memory that
+the host can read, so a native loop could wait for the GPU, read it, and encode the body
+again, without Python. MuJoCo Warp's solver would then stop early instead of running a fixed
+number of iterations, at the price of a wait in every iteration. It was not built, because the
+fixed number runs without waiting, and the kernels of an iteration skip converged worlds.
 
 **The memory pool functions for the Metal pool.** `wp.set_mempool_enabled()` and
 `wp.set_mempool_release_threshold()` describe what the allocator does, but they are documented
@@ -683,7 +770,9 @@ module, and the error is raised when that kernel is launched.
 | `@wp.func_native` snippets that are not portable to Metal | Metal compiler |
 | `wp.ref` parameters | Code generation |
 | Deterministic mode | Code generation |
-| Graph capture | `wp.capture_begin()` |
+| During a graph capture: host operations on arrays of the device, such as `numpy()` and `wp.synchronize_device()`, fills and copies that the host does, `wp.capture_if()`, `wp.capture_while()`, and `wp.capture_launch()` | The operation |
+| Saving and loading graphs: `apic=True`, `wp.capture_save()`, `wp.capture_load()`, `wp.capture_load_from_bytes()` | `wp.capture_begin()`, the functions |
+| `wp.capture_pause()`, `wp.capture_resume()`, and external captures | Existing CUDA-only checks, `wp.capture_begin()` |
 | Streams, events, and memory pools | Existing CUDA-only checks |
 | `record_cmd=True` | `launch()` |
 | `wp.Bvh`, `wp.Mesh`, `wp.HashGrid`, `wp.Volume`, and textures | Their constructors |
@@ -827,6 +916,47 @@ environments went from 70 to 50 ms, two and a half times the 20 ms of simulated 
 covers, and one environment takes 44 ms against 26 ms on the CPU: the Python cost of its
 1,640 launches is about half of that step.
 
+For the ninth stage a test captures launches, a fill, a copy, and two arrays that are made and
+freed inside the capture, checks that nothing has run when the capture ends, launches the
+graph three times, and compares the arrays with the values that three direct runs give. An
+array that is made after the capture keeps its values through the launches, and the allocator
+gets the buffers of the two arrays back when the graph is destroyed. A second test checks the
+error of each operation that a capture rejects, and that the graph holds what was recorded
+around them, which includes a fill of bytes that are not whole words. A third launches a graph
+from `wp.capture_while()`. The test of fills compares ranges that start inside a word and at
+an odd byte with the CPU.
+
+The whole steps of MuJoCo Warp and the observations of the two mjlab tasks were compared with
+the CPU as for the earlier stages, with mjlab launching graphs, and differ by the same
+amounts. The Unitree G1 task was also run with one, two, and three environments, where its
+capture failed at first on the fill of an array of one `bool` for each world, see
+[Launch](#launch).
+
+The stage was timed in pairs of runs that differ only in whether mjlab launches graphs or
+calls the simulation directly. Without graphs an environment step of the MicroDuck task took
+2.7 to 2.9 times as long for one environment, 2.6 times as long for three, 2.0 to 2.4 times
+as long for 16 and 64, 1.8 to 2.1 times as long for 256, 1.5 times as long for 1,024, and
+between 1.01 and 1.12 times as long for 4,096, in five pairs. The Unitree G1 task took 2.6
+times as long for one environment, 2.0 to 2.3 times as long for 3 to 1,024, and 1.2 times as
+long for 4,096. PPO training of the MicroDuck task with 4,096 environments ran at about
+22,700 steps per second with graphs and 21,000 without.
+
+With 4,096 MicroDuck environments the device steps between 26,000 and 28,900 environments
+per second in those pairs, with a median of 28,700 against 26,000 without graphs, and 1,200
+on the CPU. The Unitree G1 task steps about 46,200, against 39,300 without graphs. An
+environment step of 16 MicroDuck environments went from between 41 and 46 ms to 20 ms, the
+simulated time that it covers, and one environment takes 15 ms against 43 ms.
+
+For few environments the CPU is the faster device once it launches graphs too. mjlab's main
+branch does so, and the Unitree G1 task there takes 2 ms for one environment and 10 ms for 16
+on the CPU, against 15 and 18 ms on the device, which is ahead from 64 environments, with
+20 ms against 34 ms. mjlab 1.3.0, which the MicroDuck task pins, calls the simulation directly
+on the CPU and takes 21, 34, and 64 ms for 1, 16, and 64 environments, against 15, 20, and
+27 ms on the device. Made to launch graphs on the CPU, it takes 2.5, 12, and 43 ms. A graph on
+the device still hands the GPU a few hundred small commands for each physics step, which take
+it about 2 ms for one environment of either task, where the CPU runs such a kernel in a
+microsecond or two.
+
 ## Later stages
 
 - **Tile kernels.** The tile functions that have no version for blocks of several threads, of
@@ -835,9 +965,13 @@ covers, and one environment takes 44 ms against 26 ms on the CPU: the Python cos
   busy for as long as the columns before it are, while the threads whose rows are complete
   wait. Updating the rest of the matrix in each step instead would spread the same arithmetic
   evenly over the threads, which matters for systems as large as the 35x35 of the Unitree G1.
-- **Graph capture.** Replaying a recorded step natively would remove the Python cost of its
-  launches, which decides the speed of small simulations: an environment step of one MicroDuck
-  environment makes 1,640 launches, which take about 23 ms of the 44 ms of the step.
+- **Graphs.** Launching a graph encodes every command again. An indirect command buffer
+  could keep the encoding, and a native loop could give graphs the conditions of
+  `wp.capture_while()`, see [Alternatives Considered](#alternatives-considered). Copies of
+  ranges that are not whole words would need a kernel that copies bytes to be recorded.
+  Graphs could share their temporary arrays, since their launches never overlap, but an array
+  that a capture makes and that outlives the capture must not be among the shared ones, which
+  is only known when the capture ends.
 - **A BVH on the device.** Ray casts and rendering run on the CPU until then.
 - **Larger models.** Above 48 degrees of freedom MuJoCo Warp factors in blocks, which needs
   `wp.tile_view()` and the in-place triangular solves.
