@@ -5874,6 +5874,19 @@ class MetalAllocator:
     Each allocation is a Metal buffer in memory shared by the CPU and the GPU. The pointer
     returned is the buffer's host address, so host code reads and writes the memory directly
     and kernel launches translate it to the address the GPU uses.
+
+    Freed buffers are kept and handed out again to allocations of the same size. The system
+    fills a new buffer with zeros and maps it for the GPU when it is first used, which takes
+    far longer than the allocation itself, and code such as a simulation step makes its
+    temporary arrays anew every time. A reused buffer holds what its last array left there,
+    which is what :func:`warp.empty` promises. Kernels of that array run before kernels of the
+    next one, because launches run in order.
+
+    Attributes:
+        idle_limit: Bytes of freed buffers to keep, a quarter of the system's memory unless
+          set. Buffers beyond that are released, those of the sizes that were not used for
+          the longest first. Zero releases every buffer as it is freed.
+        idle_bytes: Bytes of freed buffers that are kept at the moment.
     """
 
     deallocate_requires_context_guard = False
@@ -5883,15 +5896,61 @@ class MetalAllocator:
         if not device.is_metal:
             raise ValueError(f"MetalAllocator requires a Metal device, got '{device}'")
         self.device = device
+        self.idle_limit = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 4
+        self.idle_bytes = 0
+        # size in bytes -> addresses of the idle buffers, least recently used size first
+        self._idle = collections.OrderedDict()
+        # Never waited for: the garbage collector may free an array while this thread is
+        # inside the lock, and a buffer that cannot enter the pool then is simply released.
+        self._lock = threading.Lock()
 
     def allocate(self, size_in_bytes):
-        ptr = runtime.core.wp_metal_alloc(size_in_bytes)
+        ptr = None
+        if self._lock.acquire(blocking=False):
+            try:
+                idle = self._idle.get(size_in_bytes)
+                if idle:
+                    ptr = idle.pop()
+                    self.idle_bytes -= size_in_bytes
+                    self._idle.move_to_end(size_in_bytes)
+            finally:
+                self._lock.release()
+        if not ptr:
+            ptr = runtime.core.wp_metal_alloc(size_in_bytes)
+        if not ptr:
+            # the idle buffers may be the memory that the system lacks
+            self.release_idle()
+            ptr = runtime.core.wp_metal_alloc(size_in_bytes)
         if not ptr:
             raise RuntimeError(f"Failed to allocate {size_in_bytes} bytes on device '{self.device}'")
         return ptr
 
     def deallocate(self, ptr, size_in_bytes):
-        runtime.core.wp_metal_free(ptr)
+        if size_in_bytes <= self.idle_limit and self._lock.acquire(blocking=False):
+            try:
+                self._idle.setdefault(size_in_bytes, []).append(ptr)
+                self._idle.move_to_end(size_in_bytes)
+                self.idle_bytes += size_in_bytes
+                self._release_idle(self.idle_limit)
+            finally:
+                self._lock.release()
+        else:
+            runtime.core.wp_metal_free(ptr)
+
+    def release_idle(self):
+        """Release the freed buffers that are kept for reuse."""
+        with self._lock:
+            self._release_idle(0)
+
+    def _release_idle(self, keep_bytes):
+        while self.idle_bytes > keep_bytes and self._idle:
+            size, idle = self._idle.popitem(last=False)
+            if idle:
+                runtime.core.wp_metal_free(idle.pop())
+                self.idle_bytes -= size
+            if idle:
+                self._idle[size] = idle
+                self._idle.move_to_end(size, last=False)
 
 
 class CudaDefaultAllocator:

@@ -3,6 +3,7 @@
 
 """Tests for the Metal device, which compare kernel results against the CPU device."""
 
+import gc
 import unittest
 from typing import Any
 
@@ -1185,6 +1186,42 @@ class TestMetal(unittest.TestCase):
             del x
         wp.synchronize_device("metal")
         np.testing.assert_array_equal(total.numpy(), np.full(1000, 100.0, dtype=np.float32))
+
+    def test_freed_buffers_are_reused(self):
+        """Freed buffers serve allocations of the same size, and the allocator keeps only so many of them."""
+        allocator = wp.get_device("metal").default_allocator
+        gc.collect()
+        allocator.release_idle()
+        limit = allocator.idle_limit
+        try:
+            a = wp.full(1237, 7.0, dtype=float, device="metal")
+            ptr, small = a.ptr, a.capacity
+            del a
+            self.assertEqual(allocator.idle_bytes, small)
+            # the buffer comes back, and an array of zeros does not show what the last array left there
+            b = wp.zeros(1237, dtype=float, device="metal")
+            self.assertEqual(b.ptr, ptr)
+            self.assertEqual(allocator.idle_bytes, 0)
+            np.testing.assert_array_equal(b.numpy(), 0.0)
+            del b
+
+            c = wp.empty(3511, dtype=float, device="metal")
+            large = c.capacity
+            del c
+            self.assertEqual(allocator.idle_bytes, small + large)
+            # over the limit, the size that was not used for the longest goes first
+            allocator.idle_limit = large
+            c = wp.empty(3511, dtype=float, device="metal")
+            del c
+            self.assertEqual(allocator.idle_bytes, large)
+
+            allocator.idle_limit = 0
+            c = wp.empty(3511, dtype=float, device="metal")
+            self.assertEqual(allocator.idle_bytes, 0)
+            del c
+            self.assertEqual(allocator.idle_bytes, 0)
+        finally:
+            allocator.idle_limit = limit
 
     def test_unsupported_large_matrix(self):
         """The GPU compiler mishandles thread-local arrays above a size, so larger vectors and matrices are rejected."""
