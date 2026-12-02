@@ -9,7 +9,7 @@ simulation stacks built on Warp, such as MuJoCo Warp and mjlab, cannot use the G
 machines many developers work on.
 
 The Metal backend adds a `"metal"` device that compiles kernels to Metal Shading Language (MSL)
-and runs them on the Apple GPU. It is built in stages. This document covers the first ten:
+and runs them on the Apple GPU. It is built in stages. This document covers the first eleven:
 the first runs kernels over scalars end to end, the second adds vectors, matrices, quaternions,
 and structs, which is most of what MuJoCo Warp's kernels use, the third adds tiles and native
 snippets, which lets a whole MuJoCo Warp simulation step run on the device, the fourth stops
@@ -19,8 +19,11 @@ arrays, the seventh has the GPU fill and copy arrays and run launches in smaller
 threadgroups, the eighth has the threads of a block work on a tile together, the ninth
 records the launches of a simulation step as a graph and replays them, and the tenth divides
 the factorization of a matrix evenly among the threads of a block and keeps tiles out of
-threadgroup memory where the threads can hold them. It also records the analysis of Warp's
-code generator that the later stages build on.
+threadgroup memory where the threads can hold them. The eleventh changes nothing in Warp: it
+measures what an environment step of an mjlab task spends outside the kernels of its physics
+steps, and changes the settings of the task and the patches to mjlab and MuJoCo Warp
+accordingly. The document also records the analysis of Warp's code generator that the later
+stages build on.
 
 ## Requirements
 
@@ -533,6 +536,16 @@ a patch to its simulation class, which is kept outside this repository:
 - **Larger blocks for larger systems.** MuJoCo Warp launches its Cholesky kernels in blocks
   of 32 threads. For a model with more than 32 degrees of freedom the patch sets 64 in the
   `block_dim` of the model, see [Testing Strategy](#testing-strategy).
+- **Overflow warnings.** MuJoCo Warp reports a step with more constraints or contacts than
+  its arrays hold through `wp.printf()`, which prints nothing on the device, so a simulation
+  that drops constraints would look like any other. After each step the patch compares the
+  counts with the limits on the host and warns.
+
+The MicroDuck task pins mjlab 1.3.0 and MuJoCo Warp 3.8.1, and two more patches there are not
+about the device: mjlab 1.3.0 gets the option of mjlab's main branch that leaves the sites for
+visualization out of the model, and MuJoCo Warp 3.8.1 computes the constants that derive from
+a model in a few launches instead of a few hundred, see
+[Testing Strategy](#testing-strategy).
 
 ### GPU compiler defects
 
@@ -807,7 +820,10 @@ of the time that a graph of a physics step takes for one environment, less for m
 the host can read, so a native loop could wait for the GPU, read it, and encode the body
 again, without Python. MuJoCo Warp's solver would then stop early instead of running a fixed
 number of iterations, at the price of a wait in every iteration. It was not built, because the
-fixed number runs without waiting, and the kernels of an iteration skip converged worlds.
+fixed number runs without waiting, and the kernels of an iteration skip converged worlds. A
+loop would also seldom end early for many worlds, because it runs until the last of them has
+converged: with 4,096 MicroDuck environments a world needs 5 of the 10 iterations on average,
+and the slowest world of a simulation call needs all 10 in more than 99 calls of 100.
 
 **The memory pool functions for the Metal pool.** `wp.set_mempool_enabled()` and
 `wp.set_mempool_release_threshold()` describe what the allocator does, but they are documented
@@ -860,7 +876,9 @@ module, and the error is raised when that kernel is launched.
 | Launches of more than 2^32 - 1 threads | `launch()` |
 | DLPack export | `to_dlpack()` |
 
-`wp.printf()` is not an error: it compiles to nothing, so its output is lost on Metal.
+`wp.printf()` is not an error: it compiles to nothing, so its output is lost on Metal. MuJoCo
+Warp reports constraints and contacts beyond the size of its arrays that way, and the patch
+to mjlab checks for them on the host instead, see [PyTorch and mjlab](#pytorch-and-mjlab).
 `@wp.func(inline=False)` is accepted and ignored, see
 [GPU compiler defects](#gpu-compiler-defects). `block_dim` is accepted and ignored for a
 kernel whose threads cannot cooperate on its tiles, which then runs with one thread in each
@@ -1075,6 +1093,71 @@ environments per second in them than in the runs of the ninth stage: the Unitree
 without the stage, which had measured 46,200 before, and the MicroDuck task between 25,500 and
 26,900, against 24,700 to 26,300.
 
+The eleventh stage changes no code of Warp. It looked for what an environment step of the
+MicroDuck task with 4,096 environments, 135 ms at the end of the tenth stage, spends apart
+from the kernels of its four physics steps, and found four costs outside of Warp. Each was
+timed in runs that alternate between the two settings.
+
+The task reserves 1,500 constraint rows for each world, the default of mjlab's velocity tasks,
+and its worlds held at most 70 in 3,000 simulation calls with random actions. MuJoCo Warp
+launches the kernels of its solver over every row of every world, and the model of the
+actuators, which PyTorch computes, scans the rows of every world four times in an environment
+step. With 128 rows a step took 96 to 104 ms against 134 to 136 ms, in three pairs, and the
+observations on the CPU are the same to the last bit. The number is a setting of the task,
+given when the task is started. MuJoCo Warp drops the rows beyond it and says so with
+`wp.printf()`, which is why the patch to mjlab warns, see
+[PyTorch and mjlab](#pytorch-and-mjlab). With 40 rows, or with room for 2 contacts in each
+world, the task warns in its first steps, as the Unitree G1 task does with 20 rows or 2
+contacts, and neither warns with the sizes it is run with.
+
+mjlab 1.3.0 adds a site at the origin of every environment to the model, for visualization.
+Every world holds every site, so each simulation call computes the poses of 4,103 sites in
+each of 4,096 worlds, 16.8 million poses in 0.8 GB. mjlab's main branch adds these sites only
+on request, and the patch brings that option to 1.3.0. A step then took 80 to 92 ms against
+95 to 96 ms, in four pairs, and the observations on the CPU are again the same to the last
+bit.
+
+PyTorch computes mjlab's tensors on one thread for each performance core, 12 on the Apple
+M3 Max. Most of these tensors hold some tens of numbers for each environment, and a step was
+fastest with 3 to 6 threads: it took 75 to 85 ms with 4, against 85 to 99 ms with 12 and 81
+to 83 ms with 2, in four runs of each. The script that starts the task sets 4.
+
+The task changes the center of mass of bodies and the armature of joints when it resets an
+environment, and MuJoCo Warp then computes the constants that derive from them again, for
+every world. With 4,096 environments some environment is reset in nearly every step of a
+training run. MuJoCo Warp 3.8.1 runs a triangular solve for every degree of freedom, for six
+rows of the Jacobian of every body, and for every actuator, 130 solves for this model in
+about 430 launches, which took 13.7 ms for 4,096 environments. Replaying the launches as a
+graph saved 1 ms of them: the time is not Python's but the GPU's, for hundreds of commands
+that each do little. MuJoCo Warp's main branch keeps the inverse of the inertia matrix and
+multiplies with it. A patch to 3.8.1 does the same: the solves for the degrees of freedom
+give the rows of the inverse, and one launch each computes the constants of all bodies and of
+all actuators. That took 3.5 ms. The constants are within 4e-7 of those of the release,
+relative to their size, which is how far two runs of the release are apart on the device, and
+MuJoCo Warp's tests of these functions pass.
+
+With the four changes an environment step of 4,096 environments took 72 to 91 ms, and 125 to
+146 ms in the paired runs without them, which is 1.61 to 1.90 times as long, in four pairs.
+For 1,024 environments it took 1.64 to 1.85 times as long without them, for 16 to 256 between
+1.02 and 1.24 times as long, and for one between 0.95 and 1.05 times. The device steps 45,200
+to 56,700 environments per second in those runs, against 28,100 to 32,700. PPO training with
+4,096 environments ran at 30,800 to 37,700 steps per second, against 20,400 to 22,300 without
+the changes, which is 1.49 to 1.75 times as fast, in five pairs. The constants alone account
+for a factor of 1.08 to 1.18 of that, in six pairs.
+
+None of the four costs is particular to the device, and the CPU gains from the changes as
+well: with 4,096 environments it steps 2,670 environments per second, against 1,280 without
+them, in one run of each.
+
+The observations of the task with 1, 3, and 16 environments were compared with the CPU as for
+the earlier stages and differ by the same amounts.
+
+Under a profiler a step of 4,096 environments takes 75 ms after the stage, against 143 ms
+before it. The four physics steps take 34 ms of that, against 63 ms, and the forward pass
+that mjlab runs after them 8 ms, against 16 ms, nearly all of it waiting for the GPU. The
+model of the actuators takes 12 ms, against 32 ms, and the rest of mjlab's computation about
+20 ms, against 33 ms.
+
 ## Later stages
 
 - **Tile kernels.** The tile functions that have no version for blocks of several threads, of
@@ -1091,6 +1174,9 @@ without the stage, which had measured 46,200 before, and the MicroDuck task betw
   that a capture makes and that outlives the capture must not be among the shared ones, which
   is only known when the capture ends.
 - **A BVH on the device.** Ray casts and rendering run on the CPU until then.
+- **Output from kernels.** `wp.printf()` compiles to nothing and `print()` is rejected. From
+  Metal 3.2 a shader can write messages to a log, which `MTLCompileOptions.enableLogging`
+  turns on, and the host receives them through the handler of an `MTLLogState`.
 - **Larger models.** Above 48 degrees of freedom MuJoCo Warp factors in blocks, which needs
   `wp.tile_view()` and the in-place triangular solves.
 - **Compiler errors per kernel.** Step 2 of [Partial modules](#partial-modules) compiles the
