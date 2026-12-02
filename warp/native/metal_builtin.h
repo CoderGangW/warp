@@ -1866,6 +1866,49 @@ inline void tile_scatter_masked(thread Tile& t, int i, int j, typename Tile::val
         tile_set(t, i * Tile::shape_type::dim(1) + j, value);
 }
 
+// Copies a tile into a region of another tile, which starts at the given offset. The source is read
+// completely before the destination is written, because the two may be views of the same storage.
+template <typename TileA, typename TileB> inline void tile_assign(thread TileA& dest, const thread TileB& src, int i)
+{
+    typename TileB::value_type staged[TileB::Size];
+#pragma clang loop unroll(disable)
+    for (int k = 0; k < int(TileB::Size); ++k)
+        staged[k] = tile_get(src, k);
+#pragma clang loop unroll(disable)
+    for (int k = 0; k < int(TileB::Size); ++k)
+        tile_set(dest, i + k, staged[k]);
+}
+
+template <typename TileA, typename TileB>
+inline void tile_assign(thread TileA& dest, const thread TileB& src, int i, int j)
+{
+    const int rows = TileB::shape_type::dim(0);
+    const int cols = TileB::shape_type::dim(1);
+    typename TileB::value_type staged[TileB::Size];
+#pragma clang loop unroll(disable)
+    for (int k = 0; k < int(TileB::Size); ++k)
+        staged[k] = tile_get(src, k);
+#pragma clang loop unroll(disable)
+    for (int r = 0; r < rows; ++r)
+#pragma clang loop unroll(disable)
+        for (int c = 0; c < cols; ++c)
+            tile_set(dest, (i + r) * TileA::shape_type::dim(1) + j + c, staged[r * cols + c]);
+}
+
+// Returns a square matrix tile with a vector tile added to its diagonal.
+template <typename TileA, typename TileB, typename TileC>
+inline TileC tile_diag_add(const thread TileA& a, const thread TileB& b, thread TileC& c)
+{
+    const int n = TileA::shape_type::dim(0);
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < int(TileA::Size); ++i)
+        tile_set(c, i, tile_get(a, i));
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < n; ++i)
+        tile_set(c, i * n + i, tile_get(c, i * n + i) + tile_get(b, i));
+    return c;
+}
+
 // Sorts the keys in ascending order and moves the values with them. An insertion sort, which suits the
 // tens of elements that fit in a tile; a tile of thousands needs a bitonic or radix sort like the other devices.
 template <typename TileK, typename TileV> inline void tile_sort(thread TileK& keys, thread TileV& values)
@@ -1998,6 +2041,22 @@ inline void tile_cholesky_inplace(Fwd fun_forward, thread TileA& A)
                 tile_set(A, tile_factor_index(Upper, n, j, k), T());
         }
     }
+}
+
+// Cholesky factorization into another tile, which gets zeros in the triangle opposite to the factor.
+// The first three arguments are handles of CUDA library functions, which are unused here.
+template <bool Upper, typename Fwd, typename BkwdGemm, typename BkwdTrsm, typename TileA, typename TileOut>
+inline TileOut tile_cholesky(
+    Fwd fun_forward, BkwdGemm fun_bkwd_gemm, BkwdTrsm fun_bkwd_trsm, const thread TileA& A, thread TileOut& Out
+)
+{
+    static_assert(TileA::shape_type::N == 2, "tile_cholesky() takes a square matrix tile");
+
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < int(TileA::Size); ++i)
+        tile_set(Out, i, tile_get(A, i));
+    tile_cholesky_inplace<Upper, true>(fun_forward, Out);
+    return Out;
 }
 
 // Solves with a Cholesky factor by forward and back substitution, following tile_solve.h.

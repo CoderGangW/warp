@@ -371,6 +371,30 @@ def tile_sort_kernel(
 
 
 @wp.kernel
+def tile_assemble_kernel(
+    a: wp.array3d[float],
+    d: wp.array2d[float],
+    block: wp.array3d[float],
+    factor_lower: wp.array3d[float],
+    factor_upper: wp.array3d[float],
+    patched: wp.array3d[float],
+    padded: wp.array2d[float],
+):
+    i = wp.tid()
+    matrix = wp.tile_load(a[i], shape=(TILE, TILE), storage="shared")
+    diagonal = wp.tile_load(d[i], shape=TILE)
+    shifted = wp.tile_diag_add(matrix, diagonal)
+    wp.tile_store(factor_lower[i], wp.tile_cholesky(shifted))
+    wp.tile_store(factor_upper[i], wp.tile_cholesky(shifted, fill_mode="upper"))
+
+    wp.tile_assign(matrix, wp.tile_load(block[i], shape=(2, 3)), offset=(1, 4))
+    wp.tile_store(patched[i], matrix)
+    row = wp.tile_zeros(shape=wp.static(2 * TILE), dtype=float)
+    wp.tile_assign(row, diagonal, offset=(TILE // 2,))
+    wp.tile_store(padded[i], row)
+
+
+@wp.kernel
 def countdown_kernel(remaining: wp.array[int], runs: wp.array[int]):
     remaining[0] = remaining[0] - 1
     runs[0] = runs[0] + 1
@@ -985,6 +1009,38 @@ class TestMetal(unittest.TestCase):
         np.testing.assert_array_equal(metal[1], np.take_along_axis(values, order, axis=1))
         for cpu_output, metal_output in zip(cpu, metal, strict=True):
             np.testing.assert_array_equal(metal_output, cpu_output)
+
+    def test_tile_assembly(self):
+        """A matrix gets a diagonal added and is factored into a new tile, and tiles are copied into larger ones."""
+        rng = np.random.default_rng(42)
+        count = 16
+        m = rng.standard_normal((count, TILE, TILE)).astype(np.float32)
+        a = m @ m.transpose(0, 2, 1)
+        d = rng.uniform(1.0, 2.0, (count, TILE)).astype(np.float32)
+        block = rng.standard_normal((count, 2, 3)).astype(np.float32)
+
+        def run(device):
+            outputs = [wp.zeros((count, TILE, TILE), dtype=float, device=device) for _ in range(3)]
+            outputs.append(wp.zeros((count, 2 * TILE), dtype=float, device=device))
+            inputs = [wp.array(x, dtype=float, device=device) for x in (a, d, block)]
+            wp.launch_tiled(
+                tile_assemble_kernel, dim=[count], inputs=inputs, outputs=outputs, block_dim=32, device=device
+            )
+            return [output.numpy() for output in outputs]
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        for cpu_output, metal_output in zip(cpu, metal, strict=True):
+            np.testing.assert_allclose(metal_output, cpu_output, rtol=1e-4, atol=1e-5)
+        factor_lower, factor_upper, patched, padded = metal
+        shifted = a + d[:, :, None] * np.eye(TILE, dtype=np.float32)
+        np.testing.assert_allclose(factor_lower, np.linalg.cholesky(shifted), rtol=1e-3, atol=1e-4)
+        np.testing.assert_allclose(factor_upper, factor_lower.transpose(0, 2, 1), rtol=1e-4, atol=1e-5)
+        expected = a.copy()
+        expected[:, 1:3, 4:7] = block
+        np.testing.assert_array_equal(patched, expected)
+        expected = np.zeros((count, 2 * TILE), dtype=np.float32)
+        expected[:, TILE // 2 : TILE // 2 + TILE] = d
+        np.testing.assert_array_equal(padded, expected)
 
     def test_native_snippet(self):
         """A native snippet of portable code is compiled for Metal as it is written."""
