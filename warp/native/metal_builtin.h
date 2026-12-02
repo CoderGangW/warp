@@ -1866,6 +1866,25 @@ inline void tile_scatter_masked(thread Tile& t, int i, int j, typename Tile::val
         tile_set(t, i * Tile::shape_type::dim(1) + j, value);
 }
 
+// Sorts the keys in ascending order and moves the values with them. An insertion sort, which suits the
+// tens of elements that fit in a tile; a tile of thousands needs a bitonic or radix sort like the other devices.
+template <typename TileK, typename TileV> inline void tile_sort(thread TileK& keys, thread TileV& values)
+{
+#pragma clang loop unroll(disable)
+    for (int i = 1; i < int(TileK::Size); ++i) {
+        const typename TileK::value_type key = tile_get(keys, i);
+        const typename TileV::value_type value = tile_get(values, i);
+        int j = i;
+#pragma clang loop unroll(disable)
+        for (; j > 0 && tile_get(keys, j - 1) > key; --j) {
+            tile_set(keys, j, tile_get(keys, j - 1));
+            tile_set(values, j, tile_get(values, j - 1));
+        }
+        tile_set(keys, j, key);
+        tile_set(values, j, value);
+    }
+}
+
 template <typename TileA, typename TileB> inline void tile_add_inplace(thread TileA& a, const thread TileB& b)
 {
 #pragma clang loop unroll(disable)

@@ -9,12 +9,13 @@ simulation stacks built on Warp, such as MuJoCo Warp and mjlab, cannot use the G
 machines many developers work on.
 
 The Metal backend adds a `"metal"` device that compiles kernels to Metal Shading Language (MSL)
-and runs them on the Apple GPU. It is built in stages. This document covers the first four:
+and runs them on the Apple GPU. It is built in stages. This document covers the first five:
 the first runs kernels over scalars end to end, the second adds vectors, matrices, quaternions,
 and structs, which is most of what MuJoCo Warp's kernels use, the third adds tiles and native
-snippets, which lets a whole MuJoCo Warp simulation step run on the device, and the fourth
-stops launches from waiting for the GPU. It also records the analysis of Warp's code generator
-that the later stages build on.
+snippets, which lets a whole MuJoCo Warp simulation step run on the device, the fourth stops
+launches from waiting for the GPU, and the fifth shares arrays with PyTorch, which lets mjlab
+train a policy with its simulation on the device. It also records the analysis of Warp's code
+generator that the later stages build on.
 
 ## Requirements
 
@@ -29,6 +30,7 @@ that the later stages build on.
 | R7  | CPU and CUDA behavior is unchanged | Must | The device is opt-in |
 | R8  | Builds without Metal still load | Must | Native stubs on other platforms |
 | R9  | `mjw.step()` of MuJoCo Warp runs on the device and follows the CPU trajectory | Must | Humanoid and Unitree G1 models |
+| R10 | An mjlab task trains with its simulation on the device | Must | Unitree G1 velocity task, with a patch to mjlab, see [PyTorch and mjlab](#pytorch-and-mjlab) |
 
 **Non-goals** so far: reverse-mode differentiation, acceleration structures, and graph capture.
 
@@ -124,10 +126,12 @@ costs less per launch but delays the GPU, which made large problems slower.
 was committed, which the queue completes after all earlier ones. It is called by every host
 operation on memory of the Metal device: `wp.copy()`, which `numpy()`, `list()`, `assign()`,
 and device transfers go through, fills, the array utilities that run their host
-implementation, and `wp.synchronize()` and `wp.synchronize_device()`. A place that is missed
-would read results that are not there yet, without an error. Setting the environment variable
-`WARP_METAL_SYNCHRONOUS=1` makes every launch wait, which tells such a gap apart from a wrong
-kernel.
+implementation, the condition that `wp.capture_while()` and `wp.capture_if()` read,
+`wp.to_torch()`, and `wp.synchronize()` and `wp.synchronize_device()`. A place that is missed
+would read results that are not there yet, without an error: the two capture functions were
+such places until the fifth stage, and a solver loop built on them ran more iterations than it
+needed. Setting the environment variable `WARP_METAL_SYNCHRONOUS=1` makes every launch wait,
+which tells such a gap apart from a wrong kernel.
 
 **Fills on the GPU.** `zero_()` is the host operation that simulation code calls most. The
 device's `memset` therefore encodes a fill into the command buffer, in order with the launches,
@@ -205,10 +209,13 @@ itself where a map broadcasts a scalar.
 
 The header covers the tile operations that MuJoCo Warp uses: loading and storing with
 `wp.tile_load()`, `wp.tile_load_indexed()`, and `wp.tile_store()`, construction, the views
-above, element access, maps and reductions, `wp.tile_matmul()`, `wp.tile_scan_inclusive()`, and
-the Cholesky factorization and solve in both fill modes. Tiles have one or two dimensions. A
-kernel that uses any other tile operation is left out of its module like any kernel that uses
-a builtin the header lacks.
+above, element access, maps and reductions, `wp.tile_matmul()`, `wp.tile_scan_inclusive()`,
+`wp.tile_sort()`, and the Cholesky factorization and solve in both fill modes. Tiles have one or
+two dimensions. A kernel that uses any other tile operation is left out of its module like any
+kernel that uses a builtin the header lacks.
+
+`wp.tile_sort()` is an insertion sort. The other devices use bitonic and radix sorts, which
+pay off for tiles far larger than the tens of elements that MuJoCo Warp sorts.
 
 ### Native snippets
 
@@ -218,6 +225,35 @@ what portable snippets use: `CUDA_CALLABLE`, `WP_TILE_SYNC()`, and the 64-bit bi
 `__builtin_ctzll()` and `__builtin_clzll()`. A snippet that Metal still cannot compile is
 handled by the second step of [Partial modules](#partial-modules): the function and the
 kernels that call it are left out.
+
+### PyTorch and mjlab
+
+`wp.to_torch()` returns a CPU tensor over the memory of a Metal array, without a copy, because
+that memory has a host address. `wp.device_to_torch()` accordingly maps the device to `"cpu"`.
+PyTorch then computes on the CPU cores and Warp kernels on the GPU, over the same arrays.
+Warp cannot see when PyTorch touches the memory, so the caller has to order the two: after
+launching kernels on an array, it calls `wp.synchronize_device()` before PyTorch reads or
+writes the tensor. `wp.to_torch()` itself waits once, when it creates the tensor.
+`wp.from_torch()` is unchanged: a CPU tensor becomes a CPU array, and an MPS tensor is rejected.
+
+mjlab wraps every array of a MuJoCo Warp model and its data in such tensors, and computes
+observations, rewards, and resets on them between simulation steps. It runs on the device with
+a patch to its simulation class, which is kept outside this repository:
+
+- **Two devices.** mjlab uses one device name for PyTorch and for Warp. A setting names the
+  Warp device separately, so that the tensors stay on `"cpu"` while the simulation runs on
+  `"metal"`.
+- **No graph capture.** mjlab captures a step as a graph and replays it, also on the CPU. On
+  Metal it calls the step directly, and the batching of [Launch](#launch) groups the launches.
+- **Waiting after simulation calls.** Each call that launches kernels, such as a step or a
+  reset, ends with `wp.synchronize_device()`, so that the tensors are settled whenever mjlab's
+  own code runs.
+- **A fixed number of solver iterations.** MuJoCo Warp's solver ends early through
+  `wp.capture_while()`, which without a graph reads a flag on the host, and so waits, in every
+  iteration. Its other mode runs all iterations and skips the worlds that have converged.
+- **Sensing on the CPU.** Ray casts need a BVH, which the device does not have. The patch
+  makes CPU arrays over the memory of the model and data arrays, and runs the BVH refit and the
+  ray casts as CPU kernels on them, in place.
 
 ### GPU compiler defects
 
@@ -386,6 +422,19 @@ every tiled launch sizes and binds, where the loop pragma is one macro.
 kernels of MuJoCo Warp call large functions from many places, and with all of them inlined the
 GPU compiler took up to fifteen minutes for a module.
 
+**MPS tensors.** PyTorch's own GPU device on Apple hardware is MPS, and it exchanges MPS
+tensors through DLPack with the Metal device type, so a tensor on the GPU could share a buffer
+with a Warp array. PyTorch and Warp encode into different command queues, and Metal does not
+order work between queues, so every hand-over would still wait on the host, in both directions.
+The tensors that mjlab computes on between steps are also small, a few hundred values per
+world, which the CPU handles without the per-operation cost of a GPU. Importing a buffer that
+PyTorch did not allocate was not tried.
+
+**Graph capture for mjlab.** Recording the launches of a step and replaying them natively would
+remove the Python cost of each launch, which is what mjlab uses capture for on the CPU. It is
+the larger change, and the batching already gives the GPU one command buffer per group of
+launches, so it is left for a later stage.
+
 **Sharing the native headers with Metal.** `builtin.h` and the headers it includes were given
 to the Metal compiler to measure the gap. Under MSL 3.0 they produce about 8,000 errors, 5,000
 of them for missing address spaces and 470 for `double`. Under MSL 4.1 about 2,900 remain. The
@@ -405,7 +454,7 @@ module, and the error is raised when that kernel is launched.
 | Vectors and matrices with more than 32 components | Code generation |
 | Reverse mode: `adjoint=True`, `wp.Tape.backward()` | `launch()` |
 | `wp.grad()` inside kernels | Code generation |
-| Tile operations outside `metal_builtin.h`, including `wp.tile_fft()`, `wp.tile_lu()`, the triangular solves, `wp.tile_sort()`, `wp.tile_view()`, and `wp.tile_assign()` | Code generation or Metal compiler |
+| Tile operations outside `metal_builtin.h`, including `wp.tile_fft()`, `wp.tile_lu()`, the triangular solves, `wp.tile_view()`, and `wp.tile_assign()` | Code generation or Metal compiler |
 | Tiles with more than two dimensions | Metal compiler |
 | Indexed and Fabric arrays | Code generation |
 | Arrays created inside kernels | Code generation |
@@ -462,10 +511,30 @@ For the fourth stage a test interleaves launches with fills, copies, and reducti
 compares the arrays with the CPU, and another frees arrays while launches on them are queued.
 The replay and the whole steps were repeated with launches that do not wait.
 
+For the fifth stage a test writes an array through its tensor, launches kernels on it, and
+reads the results through the tensor, another runs `wp.capture_while()` and `wp.capture_if()`
+on conditions that queued kernels write, and another sorts tiles.
+
+mjlab's Unitree G1 velocity task on flat terrain was stepped with the same seed and the same
+random actions with its simulation on the CPU and on the device, comparing the observations
+of every environment after each step. Over 1,024 environments the median difference stays near
+1e-5 and the 99th percentile near 1e-4, with single environments further apart for a few
+steps. A CPU run whose actions differ in the sixth decimal drifts from the plain CPU run by the
+same amounts, so this is the sensitivity of the simulation and not an error of the device. The
+same task then ran PPO training iterations with 4,096 environments.
+
+With that task the device steps about seven times as many environments per second as the CPU
+at 4,096 environments and twice as many at 1,024. The two are level near 256, and the CPU is
+faster below, where the Python cost of some hundreds of launches per step is most of the time.
+
 ## Later stages
 
-- **More host operations on the GPU.** `fill_()` with a value and copies between Metal arrays
-  still wait for the GPU and run on the host.
+- **More host operations on the GPU.** `wp.full()` and `fill_()` with a value and copies between
+  Metal arrays still wait for the GPU and run on the host. A MuJoCo Warp step under mjlab waits
+  about eight times for them.
+- **Graph capture.** Replaying a recorded step natively would remove the Python cost of its
+  launches, which decides the speed of small simulations.
+- **A BVH on the device.** Ray casts and rendering run on the CPU until then.
 - **Larger models.** Above 48 degrees of freedom MuJoCo Warp factors in blocks, which needs
   `wp.tile_view()`, `wp.tile_assign()`, and the in-place triangular solves.
 - **Compiler errors per kernel.** Step 2 of [Partial modules](#partial-modules) compiles the

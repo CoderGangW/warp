@@ -359,6 +359,18 @@ def tile_matmul_kernel(a: wp.array3d[float], b: wp.array3d[float], out: wp.array
 
 
 @wp.kernel
+def tile_sort_kernel(
+    keys: wp.array2d[float], values: wp.array2d[int], sorted_keys: wp.array2d[float], sorted_values: wp.array2d[int]
+):
+    i = wp.tid()
+    key_tile = wp.tile_load(keys[i], shape=TILE)
+    value_tile = wp.tile_load(values[i], shape=TILE)
+    wp.tile_sort(key_tile, value_tile)
+    wp.tile_store(sorted_keys[i], key_tile)
+    wp.tile_store(sorted_values[i], value_tile)
+
+
+@wp.kernel
 def countdown_kernel(remaining: wp.array[int], runs: wp.array[int]):
     remaining[0] = remaining[0] - 1
     runs[0] = runs[0] + 1
@@ -952,6 +964,28 @@ class TestMetal(unittest.TestCase):
         np.testing.assert_array_equal(metal, cpu)
         np.testing.assert_array_equal(metal, a @ b.transpose(0, 2, 1))
 
+    def test_tile_sort(self):
+        rng = np.random.default_rng(42)
+        count = 16
+        # distinct keys in each row, so that the order of the values is unique
+        keys = rng.permuted(np.tile(np.arange(TILE, dtype=np.float32) - 3.5, (count, 1)), axis=1)
+        values = rng.integers(0, 1000, (count, TILE)).astype(np.int32)
+
+        def run(device):
+            sorted_keys = wp.zeros((count, TILE), dtype=float, device=device)
+            sorted_values = wp.zeros((count, TILE), dtype=int, device=device)
+            inputs = [wp.array(keys, dtype=float, device=device), wp.array(values, dtype=int, device=device)]
+            outputs = [sorted_keys, sorted_values]
+            wp.launch_tiled(tile_sort_kernel, dim=[count], inputs=inputs, outputs=outputs, block_dim=32, device=device)
+            return [sorted_keys.numpy(), sorted_values.numpy()]
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        order = np.argsort(keys, axis=1)
+        np.testing.assert_array_equal(metal[0], np.take_along_axis(keys, order, axis=1))
+        np.testing.assert_array_equal(metal[1], np.take_along_axis(values, order, axis=1))
+        for cpu_output, metal_output in zip(cpu, metal, strict=True):
+            np.testing.assert_array_equal(metal_output, cpu_output)
+
     def test_native_snippet(self):
         """A native snippet of portable code is compiled for Metal as it is written."""
         values = (np.uint64(1) << np.arange(40, dtype=np.uint64)) * np.uint64(3)
@@ -1057,6 +1091,34 @@ class TestMetal(unittest.TestCase):
         np.testing.assert_array_equal(metal[1], [1])
         for cpu_output, metal_output in zip(cpu, metal, strict=True):
             np.testing.assert_array_equal(metal_output, cpu_output)
+
+    def test_torch_tensor_shares_memory(self):
+        """``wp.to_torch()`` returns a CPU tensor over the memory of the array, which the host addresses directly."""
+        try:
+            import torch  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("Requires PyTorch")
+
+        x = wp.array(np.arange(12, dtype=np.float32).reshape(4, 3), dtype=wp.vec3, device="metal")
+        flat = wp.zeros(N, dtype=float, device="metal")
+        tensor = wp.to_torch(x)
+        flat_tensor = wp.to_torch(flat)
+        self.assertEqual(tensor.device.type, "cpu")
+        self.assertEqual(tuple(tensor.shape), (4, 3))
+        self.assertEqual(wp.device_to_torch("metal"), "cpu")
+        np.testing.assert_array_equal(tensor.numpy(), x.numpy())
+
+        # a write through the tensor is visible to kernels, and their results are visible through the tensor
+        flat_tensor[:] = torch.arange(N, dtype=torch.float32)
+        for _ in range(10):
+            wp.launch(increment_kernel, dim=N, inputs=[flat, 0.5], device="metal")
+        wp.synchronize_device("metal")
+        np.testing.assert_array_equal(flat_tensor.numpy(), np.arange(N, dtype=np.float32) + 5.0)
+
+        # the tensor keeps the memory alive
+        del flat
+        self.assertEqual(float(flat_tensor[N - 1]), N - 1 + 5.0)
+        self.assertEqual(tuple(wp.to_torch(wp.zeros((0, 3), dtype=float, device="metal")).shape), (0, 3))
 
     def test_free_before_kernels_run(self):
         """An array can be freed while kernels that use it are queued: its memory stays until they have run."""

@@ -60,6 +60,9 @@ def device_to_torch(warp_device: warp.DeviceLike) -> str:
         RuntimeError: The Warp device is not compatible with PyTorch.
     """
     device = warp.get_device(warp_device)
+    if device.is_metal:
+        # arrays on the Metal device convert to CPU tensors, see to_torch()
+        return "cpu"
     if device.is_cpu or device.is_primary:
         return str(device)
     elif device.is_cuda and device.is_uva:
@@ -342,6 +345,24 @@ def from_torch(
         return a
 
 
+def _metal_host_array(a: warp.array) -> warp.array:
+    """Return a CPU array over the memory of an array on the Metal device, which the host addresses directly."""
+    host = warp.array(
+        ptr=a.ptr,
+        dtype=a.dtype,
+        shape=a.shape,
+        strides=a.strides,
+        capacity=a.capacity,
+        device="cpu",
+        copy=False,
+        grad=None if a.grad is None else _metal_host_array(a.grad),
+        requires_grad=a.requires_grad,
+    )
+    # the tensor keeps this array alive, which keeps the Metal buffer alive
+    host._ref = a
+    return host
+
+
 @warp_function
 def to_torch(a: warp.array, requires_grad: bool | None = None):
     """Convert a Warp array to a PyTorch tensor without copying the data.
@@ -349,6 +370,11 @@ def to_torch(a: warp.array, requires_grad: bool | None = None):
     The returned PyTorch tensor aliases the Warp array's storage. Clone the
     tensor if PyTorch must retain those values after Warp may modify or zero the
     underlying array.
+
+    An array on the Metal device converts to a CPU tensor over the same memory.
+    Kernels on that device run asynchronously, so call
+    :func:`wp.synchronize_device() <warp.synchronize_device>` after launching
+    kernels that use the array and before PyTorch reads or writes the tensor.
 
     Args:
         a: The Warp array to convert.
@@ -381,6 +407,10 @@ def to_torch(a: warp.array, requires_grad: bool | None = None):
         # prevent GC of the Warp array while the tensor is alive
         t._warp_array = a
         return t
+
+    if a.device.is_metal:
+        warp._src.context._synchronize_host_memory(a.device)
+        a = _metal_host_array(a)
 
     if a.device.is_cpu:
         # Torch has an issue wrapping CPU objects
