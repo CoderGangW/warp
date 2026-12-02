@@ -9,13 +9,15 @@ simulation stacks built on Warp, such as MuJoCo Warp and mjlab, cannot use the G
 machines many developers work on.
 
 The Metal backend adds a `"metal"` device that compiles kernels to Metal Shading Language (MSL)
-and runs them on the Apple GPU. It is built in stages. This document covers the first five:
+and runs them on the Apple GPU. It is built in stages. This document covers the first seven:
 the first runs kernels over scalars end to end, the second adds vectors, matrices, quaternions,
 and structs, which is most of what MuJoCo Warp's kernels use, the third adds tiles and native
 snippets, which lets a whole MuJoCo Warp simulation step run on the device, the fourth stops
-launches from waiting for the GPU, and the fifth shares arrays with PyTorch, which lets mjlab
-train a policy with its simulation on the device. It also records the analysis of Warp's code
-generator that the later stages build on.
+launches from waiting for the GPU, the fifth shares arrays with PyTorch, which lets mjlab
+train a policy with its simulation on the device, the sixth reuses the memory of freed
+arrays, and the seventh has the GPU fill and copy arrays and run launches in smaller
+threadgroups. It also records the analysis of Warp's code generator that the later stages
+build on.
 
 ## Requirements
 
@@ -88,8 +90,28 @@ arrays already treat every non-CUDA device as host memory, so they work unchange
 utilities in `warp/_src/utils.py`, such as `array_sum()` and `radix_sort_pairs()`, run their
 host implementations on Metal arrays for the same reason.
 
-This is only correct while no GPU work is pending when host code touches the memory. Every
-host operation on a Metal array waits for the GPU first for that reason, see [Launch](#launch).
+This is only correct while no GPU work is pending when host code touches the memory. Host code
+waits for the GPU before it does, and the fills and copies that the GPU can do itself are
+handed to it instead, see [Launch](#launch).
+
+`MetalAllocator` keeps the buffers of freed arrays and hands them out again to allocations of
+the same size. The system fills a new buffer with zeros and maps it for the GPU when it is
+first used, which takes far longer than the allocation call, and that time shows up in
+whichever kernel touches the buffer first. MuJoCo Warp 3.8.1 makes its temporary arrays anew
+in every step, about 13 GiB for a step of 4,096 MicroDuck environments, and most of the step
+went there. Three things make the reuse safe:
+
+- A reused buffer holds what its last array left there. `wp.empty()` promises nothing about
+  the contents, and `wp.zeros()` fills its array after it is allocated.
+- Kernels that were launched on the last array run before the kernels, fills, and copies of
+  the next one, because the GPU runs them in the order they were issued.
+- Host code waits for all launched kernels before it touches either array.
+
+The allocator keeps at most `idle_limit` bytes of idle buffers, a quarter of the system's
+memory unless set, and beyond that releases the buffers of the sizes that went unused the
+longest. When the system refuses an allocation it releases all of them and tries again.
+Buffers are matched by their exact size, which fits code that repeats its allocations and
+gains nothing for code whose sizes keep changing.
 
 ### Argument passing
 
@@ -124,19 +146,48 @@ costs less per launch but delays the GPU, which made large problems slower.
 
 **Where the host waits.** `_synchronize_host_memory()` waits for the last command buffer that
 was committed, which the queue completes after all earlier ones. It is called by every host
-operation on memory of the Metal device: `wp.copy()`, which `numpy()`, `list()`, `assign()`,
-and device transfers go through, fills, the array utilities that run their host
-implementation, the condition that `wp.capture_while()` and `wp.capture_if()` read,
-`wp.to_torch()`, and `wp.synchronize()` and `wp.synchronize_device()`. A place that is missed
-would read results that are not there yet, without an error: the two capture functions were
-such places until the fifth stage, and a solver loop built on them ran more iterations than it
-needed. Setting the environment variable `WARP_METAL_SYNCHRONOUS=1` makes every launch wait,
-which tells such a gap apart from a wrong kernel.
+operation on memory of the Metal device: the copies between the device and the CPU that
+`numpy()`, `list()`, `assign()`, and device transfers make, fills and copies of arrays that
+are not contiguous, the array utilities that run their host implementation, the condition
+that `wp.capture_while()` and `wp.capture_if()` read, `wp.to_torch()`, and `wp.synchronize()`
+and `wp.synchronize_device()`. A place that is missed would read results that are not there
+yet, without an error: the two capture functions were such places until the fifth stage, and
+a solver loop built on them ran more iterations than it needed. Setting the environment
+variable `WARP_METAL_SYNCHRONOUS=1` makes every launch wait, which tells such a gap apart from
+a wrong kernel.
 
-**Fills on the GPU.** `zero_()` is the host operation that simulation code calls most. The
-device's `memset` therefore encodes a fill into the command buffer, in order with the launches,
-and nothing waits. Metal fills whole 4-byte words, so other ranges are filled by the host after
-it has waited, as `fill_()` with a nonzero value is.
+**Fills and copies on the GPU.** Simulation code fills and copies arrays between its launches,
+and each of those operations would wait for everything that was launched before it. The device
+therefore encodes them into the command buffer, in order with the launches, and nothing waits:
+
+- `zero_()`, and a fill with a value whose bytes are all equal, becomes a blit fill.
+- A fill with any other value runs a kernel of the backend that writes the array word by word
+  from a pattern, which is the value repeated until it ends on a word.
+- `wp.copy()` between contiguous arrays of the device, which `wp.clone()` goes through,
+  becomes a blit copy.
+
+Metal documents its fills and copies for whole 4-byte words on macOS. The host does what
+remains after it has waited: ranges that are not whole words, fills whose pattern is longer
+than the 4,096 bytes that a command takes inline, and copies between overlapping ranges of one
+buffer, for which the host's `memmove()` gives the defined result. In practice the host is
+left with arrays of 8- and 16-bit elements whose size is not a multiple of four bytes, and
+with views into such arrays that start inside a word.
+
+**Threadgroups.** Metal runs the threads of a launch in threadgroups, and the launch chooses
+how many threads form one. Generated kernels use neither threadgroup memory nor barriers, so
+the size changes how the GPU schedules the threads and nothing else. Until the seventh stage
+launches used the largest group that a pipeline allows, up to 1,024 threads. On the Apple M3
+Max a kernel that computes for a while in each thread takes two to three times as long in
+groups of 1,024 threads as in groups of 128 when the launch has 1,024 or 4,096 threads, and
+the difference fades as launches grow, to a tenth at 262,144 threads. Groups of 32 to 256
+threads do not differ for that kernel beyond the variation between runs. Small groups cost
+where threads do little: a launch of 16 million threads that each compute one element takes
+0.47 ms in groups of 128 threads or more, 0.65 ms in groups of 64, and 1.24 ms in groups of
+32. Launches therefore use groups of 128 threads, or the largest that the pipeline allows if
+that is fewer. The times fit a GPU that
+keeps the threads of a group on one of its cores, so that a launch of few groups leaves cores
+idle, but this was not confirmed. The environment variable `WARP_METAL_THREADGROUP_SIZE` sets
+another size, because the times come from one GPU.
 
 **Freed arrays.** An array can be freed while kernels that use it are queued. Each command
 buffer holds the buffers that its commands use until it has run, so the memory outlives the
@@ -210,12 +261,22 @@ itself where a map broadcasts a scalar.
 The header covers the tile operations that MuJoCo Warp uses: loading and storing with
 `wp.tile_load()`, `wp.tile_load_indexed()`, and `wp.tile_store()`, construction, the views
 above, element access, maps and reductions, `wp.tile_matmul()`, `wp.tile_scan_inclusive()`,
-`wp.tile_sort()`, and the Cholesky factorization and solve in both fill modes. Tiles have one or
-two dimensions. A kernel that uses any other tile operation is left out of its module like any
+`wp.tile_sort()`, `wp.tile_assign()`, `wp.tile_diag_add()`, and the Cholesky factorization, in
+place and into a new tile, and solve in both fill modes. Tiles have one or two dimensions. A kernel that uses any other tile operation is left out of its module like any
 kernel that uses a builtin the header lacks.
 
 `wp.tile_sort()` is an insertion sort. The other devices use bitonic and radix sorts, which
 pay off for tiles far larger than the tens of elements that MuJoCo Warp sorts.
+
+One thread per block makes a tiled kernel as slow as one GPU thread, which runs serial code
+far slower than a CPU core does. MuJoCo Warp's solver computes the product `J^T D J` of each
+world with tiles. For 20 degrees of freedom and 35 constraint rows that kernel takes the
+device between 3.3 and 4.5 ms whether the launch has 256 worlds or 4,096, and the CPU device
+3.0 ms for 1,024 worlds. A kernel with one thread for each element of the result takes the
+device 0.06 ms for 256 worlds and 0.55 ms for 4,096. In an environment step of 4,096 MicroDuck
+environments the four tiled kernels of the solver take roughly 100 ms of the 145 ms that the
+simulation calls take, measured by waiting for the GPU around their launches and subtracting
+what such a wait costs for an empty kernel. See [Later stages](#later-stages).
 
 ### Native snippets
 
@@ -409,10 +470,20 @@ generation of the CPU and CUDA backends. The rewrite is a Metal-only pass over t
 statements, in the same place where CUDA grid-stride kernels already rewrite `return`.
 
 **Cooperative tiles in threadgroup memory.** This is the CUDA design, and Metal has the
-pieces: `threadgroup` memory and a barrier. It would need the cooperative tile headers ported,
-with a third address space on every tile reference, to speed up operations whose tiles are a
-few dozen elements wide in MuJoCo Warp. One thread per block reuses the semantics the CPU
-already defines.
+pieces: `threadgroup` memory and a barrier. It needs the cooperative tile headers ported, with
+a third address space on every tile reference. The third stage chose one thread per block
+because that reuses the semantics the CPU already defines and the tiles of MuJoCo Warp are a
+few dozen elements wide. The seventh stage measured what the choice costs, see
+[Tiles](#tiles), which puts the design back among the [later stages](#later-stages).
+
+**The largest threadgroup for every launch.** Apple's sample for calculations on a GPU does
+this, and it schedules the fewest groups. It is the slowest size for launches of a few
+thousand threads, which are most of a simulation step with as many worlds, see
+[Launch](#launch).
+
+**A threadgroup size chosen for each launch.** Large groups for launches of many threads would
+save the scheduling of small groups where it shows. The saving is about 10 microseconds for a
+launch of a million threads, which is not worth a rule that needs tuning for each GPU.
 
 **Tiles in device memory.** Keeping tile storage in a scratch buffer would also avoid the
 first compiler defect, since it does not occur there. It needs a per-thread allocation that
@@ -435,6 +506,16 @@ remove the Python cost of each launch, which is what mjlab uses capture for on t
 the larger change, and the batching already gives the GPU one command buffer per group of
 launches, so it is left for a later stage.
 
+**The memory pool functions for the Metal pool.** `wp.set_mempool_enabled()` and
+`wp.set_mempool_release_threshold()` describe what the allocator does, but they are documented
+for CUDA and raise an error for every other device, and code checks `is_mempool_supported`
+before it uses CUDA calls. The limit is an attribute of the allocator until those functions
+are opened to other devices.
+
+**A Metal heap.** Sub-allocating arrays from an `MTLHeap` would also serve arrays of new
+sizes from memory that was used before. It needs native code and its own bookkeeping of free
+ranges. Reusing whole buffers took a few lines and removed the cost that was measured.
+
 **Sharing the native headers with Metal.** `builtin.h` and the headers it includes were given
 to the Metal compiler to measure the gap. Under MSL 3.0 they produce about 8,000 errors, 5,000
 of them for missing address spaces and 470 for `double`. Under MSL 4.1 about 2,900 remain. The
@@ -454,7 +535,7 @@ module, and the error is raised when that kernel is launched.
 | Vectors and matrices with more than 32 components | Code generation |
 | Reverse mode: `adjoint=True`, `wp.Tape.backward()` | `launch()` |
 | `wp.grad()` inside kernels | Code generation |
-| Tile operations outside `metal_builtin.h`, including `wp.tile_fft()`, `wp.tile_lu()`, the triangular solves, `wp.tile_view()`, and `wp.tile_assign()` | Code generation or Metal compiler |
+| Tile operations outside `metal_builtin.h`, including `wp.tile_fft()`, `wp.tile_lu()`, the triangular solves, `wp.tile_view()`, and `wp.tile_matmul()` with an output tile | Code generation or Metal compiler |
 | Tiles with more than two dimensions | Metal compiler |
 | Indexed and Fabric arrays | Code generation |
 | Arrays created inside kernels | Code generation |
@@ -513,7 +594,8 @@ The replay and the whole steps were repeated with launches that do not wait.
 
 For the fifth stage a test writes an array through its tensor, launches kernels on it, and
 reads the results through the tensor, another runs `wp.capture_while()` and `wp.capture_if()`
-on conditions that queued kernels write, and another sorts tiles.
+on conditions that queued kernels write, and another sorts tiles. One more factors a matrix
+with a diagonal added into a new tile and copies tiles into larger ones.
 
 mjlab's Unitree G1 velocity task on flat terrain was stepped with the same seed and the same
 random actions with its simulation on the CPU and on the device, comparing the observations
@@ -527,16 +609,59 @@ With that task the device steps about seven times as many environments per secon
 at 4,096 environments and twice as many at 1,024. The two are level near 256, and the CPU is
 faster below, where the Python cost of some hundreds of launches per step is most of the time.
 
+The MicroDuck walking task of `microduck_rl` ran the same comparison and training on the
+releases it pins, mjlab 1.3.0 and MuJoCo Warp 3.8.1, with the same patch to mjlab. That robot
+falls within a few steps of random actions, so the runs drift apart much sooner, again by the
+amounts of a CPU run with perturbed actions. A viewer of 16 environments runs at a seventh of
+real time with the simulation on the device, for the same Python cost.
+
+For the sixth stage a test frees arrays and checks that their buffers come back, that an
+array of zeros does not show the contents of the array before, and that the allocator keeps
+no more idle memory than its limit. With 4,096 MicroDuck environments the device stepped
+about five times as many environments per second as the CPU before buffers were reused and
+twelve times as many after, and PPO training went from about 5,000 to 11,000 steps per
+second. The observations still differ from the CPU's by the amounts of the perturbed run.
+The Unitree G1 task on MuJoCo Warp 4.0.1, which allocates far less in a step, gained about a
+tenth. In the MicroDuck step that remains, the tensor computations of mjlab on the CPU are
+about a third of the time.
+
+For the seventh stage a test fills arrays with values of one to twelve bytes and copies
+between arrays and inside one, between launches, and compares the arrays with the CPU. It
+includes the sizes and offsets that the host handles and a copy between overlapping ranges.
+Another multiplies tiles in a loop whose first product is NaN. A tile made in a run-time loop
+takes the storage of the one from the iteration before, and `wp.tile_matmul()` used to add the
+old contents of its result scaled by zero, so every later product became NaN too. The
+function now leaves the result unread, as the other devices do.
+
+An environment step of the MicroDuck task under mjlab waited for the GPU 58 times before this
+stage, 53 of them for fills and copies inside MuJoCo Warp, and waits 5 times after it. The two
+changes were timed in pairs of runs that differ only in them: the old group size through the
+environment variable, and fills and copies done by the host. The environment step of that
+task took 1.4 to 1.7 times as long without the changes for 1 to 256 environments, 1.75 times
+as long for 1,024, and 1.5 times as long for 4,096. The fills and copies make the difference
+for few environments, where the GPU has little to do and the step is a chain of waits, and
+the threadgroups for many. The Unitree G1 task took 1.2 to 1.3 times as long without the
+changes for 256 environments and 1.5 to 1.6 times as long from 1,024.
+
+With 4,096 MicroDuck environments the device now steps about 23,500 environments per second,
+against 14,500 after the sixth stage and 1,200 on the CPU, and PPO training runs at about
+16,000 steps per second. The Unitree G1 task steps about 17,700 environments per second with
+4,096 environments. An environment step of 16 MicroDuck environments went from 109 to 67 ms,
+which is still more than three times the 20 ms of simulated time that it covers. Trajectories
+and observations were compared with the CPU as for the earlier stages.
+
 ## Later stages
 
-- **More host operations on the GPU.** `wp.full()` and `fill_()` with a value and copies between
-  Metal arrays still wait for the GPU and run on the host. A MuJoCo Warp step under mjlab waits
-  about eight times for them.
+- **Tile kernels.** A tiled kernel is bound by the time of one GPU thread, see [Tiles](#tiles),
+  and the tiled kernels of MuJoCo Warp's solver are the largest part of a step with thousands
+  of worlds. Either the threads of a threadgroup share the work on a tile, as on CUDA, or the
+  kernels that matter are written with one thread per element, outside Warp.
 - **Graph capture.** Replaying a recorded step natively would remove the Python cost of its
-  launches, which decides the speed of small simulations.
+  launches, which decides the speed of small simulations: an environment step of one MicroDuck
+  environment makes 1,640 launches, which take about 23 ms of the 50 to 80 ms of the step.
 - **A BVH on the device.** Ray casts and rendering run on the CPU until then.
 - **Larger models.** Above 48 degrees of freedom MuJoCo Warp factors in blocks, which needs
-  `wp.tile_view()`, `wp.tile_assign()`, and the in-place triangular solves.
+  `wp.tile_view()` and the in-place triangular solves.
 - **Compiler errors per kernel.** Step 2 of [Partial modules](#partial-modules) compiles the
   module once for every round of rejected kernels.
 - **GPU compiler defects.** Drop the workarounds and the size limit once the systems that the
