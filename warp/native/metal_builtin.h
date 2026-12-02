@@ -2370,36 +2370,49 @@ inline int tile_lane_row(int from, uint lane)
     return from + int((lane + WP_TILE_BLOCK_DIM - uint(from) % WP_TILE_BLOCK_DIM) % WP_TILE_BLOCK_DIM);
 }
 
-// Completes a Cholesky factorization in place whose first diagonal element already holds its square root.
-// Step j fills in column j: each thread computes it for its rows, from elements that earlier steps
-// completed, and the thread of row j + 1, whose row is complete with it, also computes that row's diagonal
-// element. The barrier that ends the step lets the next one read them.
+// Cholesky factorization in place of the triangle of a matrix that holds the factor. Step j completes column
+// j: each thread divides the elements of the column in its rows by the square root of the diagonal element,
+// and after a barrier the threads subtract the products of the elements of that column from the columns
+// that are left. They count through the elements that are left, and each thread takes those whose number
+// leaves its lane as the remainder of a division by the block size, so the threads share the work evenly
+// however few rows are left. The square root of the diagonal element is stored after the barrier, because
+// until then every thread reads the element.
 template <bool Upper, typename T, typename Layout, bool Owner>
 inline void tile_cholesky_columns(uint lane, const thread tile_shared_t<T, Layout, Owner>& A)
 {
     const int n = Layout::shape_type::dim(1);
 
 #pragma clang loop unroll(disable)
-    for (int j = 0; j + 1 < n; ++j) {
-        const T inv_s = T(1) / tile_get(A, j * n + j);
+    for (int j = 0; j < n; ++j) {
+        const T s = sqrt(tile_get(A, j * n + j));
+        const T inv_s = T(1) / s;
 #pragma clang loop unroll(disable)
         for (int i = tile_lane_row(j + 1, lane); i < n; i += WP_TILE_BLOCK_DIM) {
-            T s_i = tile_get(A, tile_factor_index(Upper, n, i, j));
-#pragma clang loop unroll(disable)
-            for (int k = 0; k < j; ++k)
-                s_i -= tile_get(A, tile_factor_index(Upper, n, i, k)) * tile_get(A, tile_factor_index(Upper, n, j, k));
-            s_i *= inv_s;
-            tile_set(A, tile_factor_index(Upper, n, i, j), s_i);
+            const int ij = tile_factor_index(Upper, n, i, j);
+            tile_set(A, ij, tile_get(A, ij) * inv_s);
+        }
+        tile_sync();
 
-            if (i == j + 1) {
-                T diagonal = tile_get(A, i * n + i) - s_i * s_i;
+        if (lane == 0)
+            tile_set(A, j * n + j, s);
+        // Element t of what is left is in row j + 1 + r and column j + 1 + c of the matrix, where row r has
+        // the columns from 0 to r and therefore starts at element r * (r + 1) / 2.
+        const int left = n - 1 - j;
 #pragma clang loop unroll(disable)
-                for (int k = 0; k < j; ++k) {
-                    T value = tile_get(A, tile_factor_index(Upper, n, i, k));
-                    diagonal -= value * value;
-                }
-                tile_set(A, i * n + i, sqrt(diagonal));
+        for (int t = lane; t < left * (left + 1) / 2; t += WP_TILE_BLOCK_DIM) {
+            int r = int((sqrt(float(8 * t + 1)) - 1.0f) * 0.5f);
+            int c = t - r * (r + 1) / 2;
+            // for the first element of a row, the square root can come out just below a whole number
+            if (c > r) {
+                c -= r + 1;
+                ++r;
             }
+            const int i = j + 1 + r;
+            const int k = j + 1 + c;
+            const int ik = tile_factor_index(Upper, n, i, k);
+            const T product
+                = tile_get(A, tile_factor_index(Upper, n, i, j)) * tile_get(A, tile_factor_index(Upper, n, k, j));
+            tile_set(A, ik, tile_get(A, ik) - product);
         }
         tile_sync();
     }
@@ -2416,15 +2429,13 @@ inline void tile_cholesky_inplace(uint lane, Fwd fun_forward, const thread tile_
     static_assert(Layout::shape_type::N == 2, "tile_cholesky_inplace() takes a square matrix tile");
     const int n = Layout::shape_type::dim(1);
 
+    // The factorization neither reads nor stores these elements, and its barriers follow the stores.
     if (ZeroOpposite) {
 #pragma clang loop unroll(disable)
         for (int linear = lane; linear < n * n; linear += WP_TILE_BLOCK_DIM)
             if (tile_factor_opposite(Upper, linear / n, linear % n))
                 tile_set(A, linear, T());
     }
-    if (lane == 0)
-        tile_set(A, 0, sqrt(tile_get(A, 0)));
-    tile_sync();
     tile_cholesky_columns<Upper>(lane, A);
 }
 
@@ -2453,10 +2464,8 @@ inline void tile_cholesky(
     const int n = Layout::shape_type::dim(1);
 
 #pragma clang loop unroll(disable)
-    for (int linear = lane; linear < n * n; linear += WP_TILE_BLOCK_DIM) {
-        T value = tile_factor_opposite(Upper, linear / n, linear % n) ? T() : tile_get(A, linear);
-        tile_set(Out, linear, linear == 0 ? sqrt(value) : value);
-    }
+    for (int linear = lane; linear < n * n; linear += WP_TILE_BLOCK_DIM)
+        tile_set(Out, linear, tile_factor_opposite(Upper, linear / n, linear % n) ? T() : tile_get(A, linear));
     tile_sync();
     tile_cholesky_columns<Upper>(lane, Out);
 }

@@ -963,10 +963,11 @@ class TestMetal(unittest.TestCase):
         np.testing.assert_array_equal(out.numpy(), np.arange(8))
 
     def test_tile_cholesky(self):
-        """The threads of a block factor and solve a system together, each working on the rows that are its own.
+        """The threads of a block factor and solve a system together, sharing the elements of each step.
 
-        A block with fewer threads than the matrix has rows gives a thread several rows, and one thread does
-        all of the work in a block of its own.
+        A block with fewer threads than the matrix has rows gives a thread several rows, the threads of a
+        block of 64 do not all run in step with each other, and one thread does all of the work in a block
+        of its own.
         """
         rng = np.random.default_rng(42)
         count = 16
@@ -995,7 +996,7 @@ class TestMetal(unittest.TestCase):
             np.testing.assert_allclose(factor_upper, factor_lower.transpose(0, 2, 1), rtol=1e-4, atol=1e-5)
             np.testing.assert_allclose(factor_copy, factor_lower, rtol=1e-4, atol=1e-5)
 
-        for size, block_dim in ((6, 32), (9, 4), (9, 1)):
+        for size, block_dim in ((6, 32), (9, 4), (12, 64), (9, 1)):
             with self.subTest(size=size, block_dim=block_dim):
                 check(size, block_dim)
 
