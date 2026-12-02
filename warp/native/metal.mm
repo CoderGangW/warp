@@ -8,6 +8,9 @@
 // in batches. Arrays live in memory that the host reads and writes directly, so host code that
 // is about to touch array memory calls wp_metal_synchronize() first, which the Python side does
 // for every such operation.
+//
+// A graph capture records the launches, fills and copies instead of encoding them. Launching the
+// graph encodes what it recorded, without the work that Python does for every launch.
 
 #include "warp.h"
 
@@ -23,6 +26,39 @@
 #include <vector>
 
 namespace {
+
+// What a launch, a fill or a copy encodes for the GPU. A graph keeps the commands that were
+// issued while it was captured.
+struct MetalCommand {
+    enum Kind {
+        KERNEL,  // runs a kernel
+        PATTERN,  // repeats a value over a range, with a kernel of fill_pipeline()
+        FILL,  // sets the bytes of a range to a value
+        COPY,  // copies a range
+    };
+    Kind kind;
+
+    // KERNEL and PATTERN
+    id<MTLComputePipelineState> pipeline;
+    NSUInteger threads = 0;
+    NSUInteger group_size = 0;
+    std::vector<uint8_t> bounds;  // the launch bounds of a KERNEL
+    std::vector<uint8_t> args;  // the arguments of a KERNEL, with the addresses the GPU uses, or the value of a PATTERN
+    uint32_t count = 0;  // the words or the bytes of the value of a PATTERN, whichever its kernel writes
+    id<MTLBuffer> args_buffer;  // holds arguments that are too large to copy into the command buffer
+
+    // The buffers that a KERNEL reaches through the addresses in its arguments, the destination of
+    // a PATTERN or a FILL, or the destination and the source of a COPY.
+    std::vector<id<MTLBuffer>> buffers;
+    size_t offset = 0;  // of the range in the destination
+    size_t source_offset = 0;
+    size_t size = 0;  // bytes of a FILL or a COPY
+    uint8_t value = 0;  // of a FILL
+};
+
+struct MetalGraph {
+    std::vector<MetalCommand> commands;
+};
 
 struct MetalState {
     id<MTLDevice> device;
@@ -50,9 +86,13 @@ struct MetalState {
     // The first error of a command buffer since the last synchronization, which reports it.
     std::string pending_error;
 
-    // The kernel that fills memory with a value, see fill_pipeline().
-    id<MTLComputePipelineState> fill;
-    bool fill_failed = false;
+    // The kernels that fill memory with a value, see fill_pipeline().
+    id<MTLComputePipelineState> fill[2];
+    bool fill_compiled = false;
+
+    // The graph that records commands instead of the GPU running them, between
+    // wp_metal_capture_begin() and wp_metal_capture_end().
+    MetalGraph* capture = nullptr;
 };
 
 struct MetalModule {
@@ -201,29 +241,154 @@ id<MTLBlitCommandEncoder> begin_blit(MetalState* state)
     return [state->open blitCommandEncoder];
 }
 
-// Returns the kernel that repeats a pattern of 4-byte words over a buffer, or nil if it does not
-// compile, in which case the host fills. The caller holds the mutex.
-id<MTLComputePipelineState> fill_pipeline(MetalState* state)
+// Returns the kernel that repeats a pattern over a buffer, of which each thread writes a 4-byte
+// word or else a byte, or nil if it does not compile, in which case the host fills. The caller
+// holds the mutex.
+id<MTLComputePipelineState> fill_pipeline(MetalState* state, bool bytes)
 {
-    if (state->fill || state->fill_failed)
-        return state->fill;
+    if (!state->fill_compiled) {
+        state->fill_compiled = true;
 
-    NSString* source = @"kernel void wp_fill(device uint* dest [[buffer(0)]], constant uint* pattern [[buffer(1)]],\n"
-                        "                    constant uint& words [[buffer(2)]], uint i [[thread_position_in_grid]])\n"
-                        "{\n"
-                        "    dest[i] = pattern[i % words];\n"
-                        "}\n";
-    MTLCompileOptions* options = [MTLCompileOptions new];
-    if (@available(macOS 13.0, *))
-        options.languageVersion = MTLLanguageVersion3_0;
+        NSString* source = @"#define FILL(name, type) \\\n"
+                            "    kernel void name(device type* dest [[buffer(0)]], constant type* pattern [[buffer(1)]], \\\n"
+                            "                     constant uint& count [[buffer(2)]], uint i [[thread_position_in_grid]]) \\\n"
+                            "    { \\\n"
+                            "        dest[i] = pattern[i % count]; \\\n"
+                            "    }\n"
+                            "FILL(wp_fill_words, uint)\n"
+                            "FILL(wp_fill_bytes, uchar)\n";
+        MTLCompileOptions* options = [MTLCompileOptions new];
+        if (@available(macOS 13.0, *))
+            options.languageVersion = MTLLanguageVersion3_0;
 
-    NSError* error = nil;
-    id<MTLLibrary> library = [state->device newLibraryWithSource:source options:options error:&error];
-    id<MTLFunction> function = [library newFunctionWithName:@"wp_fill"];
-    if (function)
-        state->fill = [state->device newComputePipelineStateWithFunction:function error:&error];
-    state->fill_failed = !state->fill;
-    return state->fill;
+        NSError* error = nil;
+        id<MTLLibrary> library = [state->device newLibraryWithSource:source options:options error:&error];
+        for (int i = 0; i < 2; ++i) {
+            id<MTLFunction> function = [library newFunctionWithName:i ? @"wp_fill_bytes" : @"wp_fill_words"];
+            if (function)
+                state->fill[i] = [state->device newComputePipelineStateWithFunction:function error:&error];
+        }
+    }
+    return state->fill[bytes];
+}
+
+// Encodes a command into the open command buffer, after the commands before it, and commits the
+// command buffer when that is due. The caller holds the mutex.
+void encode(MetalState* state, const MetalCommand& command)
+{
+    if (command.kind == MetalCommand::FILL || command.kind == MetalCommand::COPY) {
+        id<MTLBlitCommandEncoder> encoder = begin_blit(state);
+        if (command.kind == MetalCommand::FILL) {
+            [encoder fillBuffer:command.buffers[0] range:NSMakeRange(command.offset, command.size) value:command.value];
+        } else {
+            [encoder copyFromBuffer:command.buffers[1]
+                       sourceOffset:command.source_offset
+                           toBuffer:command.buffers[0]
+                  destinationOffset:command.offset
+                               size:command.size];
+        }
+        [encoder endEncoding];
+    } else {
+        begin_commands(state);
+        if (!state->compute)
+            state->compute = [state->open computeCommandEncoder];
+
+        id<MTLComputeCommandEncoder> encoder = state->compute;
+        [encoder setComputePipelineState:command.pipeline];
+        if (command.kind == MetalCommand::KERNEL) {
+            [encoder setBytes:command.bounds.data() length:command.bounds.size() atIndex:0];
+            if (command.args_buffer)
+                [encoder setBuffer:command.args_buffer offset:0 atIndex:1];
+            else
+                [encoder setBytes:command.args.data() length:command.args.size() atIndex:1];
+
+            // Buffers reached through addresses in the arguments are not bound, so declare them.
+            for (id<MTLBuffer> buffer : command.buffers)
+                [encoder useResource:buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        } else {
+            [encoder setBuffer:command.buffers[0] offset:command.offset atIndex:0];
+            [encoder setBytes:command.args.data() length:command.args.size() atIndex:1];
+            [encoder setBytes:&command.count length:sizeof(command.count) atIndex:2];
+        }
+        [encoder dispatchThreads:MTLSizeMake(command.threads, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(command.group_size, 1, 1)];
+    }
+
+    for (id<MTLBuffer> buffer : command.buffers)
+        [state->open_buffers addObject:buffer];
+    if (command.args_buffer)
+        [state->open_buffers addObject:command.args_buffer];
+    commit_if_due(state);
+}
+
+// Records the command in the graph that is being captured, or else encodes it for the GPU.
+void submit(MetalState* state, MetalCommand&& command)
+{
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->capture)
+        state->capture->commands.push_back(std::move(command));
+    else
+        encode(state, command);
+}
+
+// Waits for the kernels that were launched, before the host does a fill or a copy that the GPU
+// cannot do. A graph records only what the GPU does, so such an operation fails during a capture,
+// where it would be missing from every launch of the graph.
+bool wait_for_host(MetalState* state, const char* operation)
+{
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->capture) {
+            wp::set_error_string(
+                "Graph capture cannot record this %s, which the host has to do: the GPU fills with values of up to "
+                "%d bytes, and copies ranges of whole 4-byte words that do not overlap",
+                operation, (int)INLINE_ARGS_MAX_BYTES
+            );
+            return false;
+        }
+    }
+    return wp_metal_synchronize();
+}
+
+// Queues a kernel that fills array memory with copies of a value. Returns false where the host
+// has to fill instead: the memory is not that of an array, the value does not fit into a command
+// buffer, or the kernel does not compile.
+bool fill_with_kernel(MetalState* state, void* dest, const uint8_t* value, size_t value_size, size_t count)
+{
+    const size_t n = value_size * count;
+
+    MetalCommand command;
+    command.kind = MetalCommand::PATTERN;
+    id<MTLBuffer> buffer = find_range(state, dest, n, &command.offset);
+    if (!buffer)
+        return false;
+
+    // A thread writes a word where the range is made of whole words, and a byte elsewhere.
+    const size_t unit = command.offset % 4 == 0 && n % 4 == 0 ? 4 : 1;
+
+    // the shortest run of whole units that holds whole values
+    size_t pattern_size = value_size;
+    while (pattern_size % unit != 0)
+        pattern_size += value_size;
+    if (pattern_size > INLINE_ARGS_MAX_BYTES || n / unit > UINT32_MAX)
+        return false;
+
+    command.args.resize(pattern_size);
+    for (size_t i = 0; i < pattern_size; ++i)
+        command.args[i] = value[i % value_size];
+    command.count = (uint32_t)(pattern_size / unit);
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        command.pipeline = fill_pipeline(state, unit == 1);
+    }
+    if (!command.pipeline)
+        return false;
+
+    command.threads = n / unit;
+    command.group_size = threadgroup_size(command.pipeline);
+    command.buffers.push_back(buffer);
+    submit(state, std::move(command));
+    return true;
 }
 
 }  // namespace
@@ -280,7 +445,7 @@ void wp_metal_free(void* ptr)
 
 // Fills array memory with a byte value, in order with the kernels that were launched. The GPU
 // does the fill so that the host does not have to wait for those kernels first. Metal fills
-// ranges of whole 4-byte words, so other ranges are filled by the host after it has waited.
+// ranges of whole 4-byte words, and a kernel fills the others.
 bool wp_metal_memset(void* dest, int value, size_t n)
 {
     MetalState* state = metal_state();
@@ -288,28 +453,30 @@ bool wp_metal_memset(void* dest, int value, size_t n)
         return true;
 
     @autoreleasepool {
-        size_t offset = 0;
-        id<MTLBuffer> buffer = find_range(state, dest, n, &offset);
-        if (!buffer || offset % 4 != 0 || n % 4 != 0) {
-            if (!wp_metal_synchronize())
-                return false;
-            memset(dest, value, n);
+        MetalCommand command;
+        command.kind = MetalCommand::FILL;
+        command.size = n;
+        command.value = (uint8_t)value;
+
+        id<MTLBuffer> buffer = find_range(state, dest, n, &command.offset);
+        if (buffer && command.offset % 4 == 0 && n % 4 == 0) {
+            command.buffers.push_back(buffer);
+            submit(state, std::move(command));
             return true;
         }
 
-        std::lock_guard<std::mutex> lock(state->mutex);
-        id<MTLBlitCommandEncoder> encoder = begin_blit(state);
-        [encoder fillBuffer:buffer range:NSMakeRange(offset, n) value:(uint8_t)value];
-        [encoder endEncoding];
-        [state->open_buffers addObject:buffer];
-        commit_if_due(state);
+        if (fill_with_kernel(state, dest, &command.value, 1, n))
+            return true;
+        if (!wait_for_host(state, "fill"))
+            return false;
+        memset(dest, value, n);
         return true;
     }
 }
 
 // Fills array memory with copies of a value, in order with the kernels that were launched. A
-// kernel repeats the value over ranges of whole 4-byte words. The host fills other ranges after
-// it has waited.
+// kernel repeats the value over the range. The host fills after it has waited where the kernel
+// cannot, see fill_with_kernel().
 bool wp_metal_memtile(void* dest, const void* value, size_t value_size, size_t count)
 {
     MetalState* state = metal_state();
@@ -325,39 +492,11 @@ bool wp_metal_memtile(void* dest, const void* value, size_t value_size, size_t c
         return wp_metal_memset(dest, bytes[0], n);
 
     @autoreleasepool {
-        // the shortest run of whole words that holds whole values
-        std::vector<uint8_t> pattern(value_size % 4 == 0 ? value_size : value_size % 2 == 0 ? 2 * value_size : 4 * value_size);
-        for (size_t i = 0; i < pattern.size(); ++i)
-            pattern[i] = bytes[i % value_size];
-        const uint32_t words = (uint32_t)(pattern.size() / 4);
-
-        size_t offset = 0;
-        id<MTLBuffer> buffer = find_range(state, dest, n, &offset);
-        id<MTLComputePipelineState> pipeline = nil;
-        if (buffer && offset % 4 == 0 && n % 4 == 0 && n / 4 <= UINT32_MAX && pattern.size() <= INLINE_ARGS_MAX_BYTES) {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            pipeline = fill_pipeline(state);
-        }
-        if (!pipeline) {
-            if (!wp_metal_synchronize())
-                return false;
-            wp_memtile_host(dest, value, value_size, count);
+        if (fill_with_kernel(state, dest, bytes, value_size, count))
             return true;
-        }
-
-        std::lock_guard<std::mutex> lock(state->mutex);
-        begin_commands(state);
-        if (!state->compute)
-            state->compute = [state->open computeCommandEncoder];
-
-        id<MTLComputeCommandEncoder> encoder = state->compute;
-        [encoder setComputePipelineState:pipeline];
-        [encoder setBuffer:buffer offset:offset atIndex:0];
-        [encoder setBytes:pattern.data() length:pattern.size() atIndex:1];
-        [encoder setBytes:&words length:sizeof(words) atIndex:2];
-        [encoder dispatchThreads:MTLSizeMake(n / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadgroup_size(pipeline), 1, 1)];
-        [state->open_buffers addObject:buffer];
-        commit_if_due(state);
+        if (!wait_for_host(state, "fill"))
+            return false;
+        wp_memtile_host(dest, value, value_size, count);
         return true;
     }
 }
@@ -371,27 +510,26 @@ bool wp_metal_memcpy(void* dest, const void* src, size_t n)
         return true;
 
     @autoreleasepool {
-        size_t dest_offset = 0;
-        size_t src_offset = 0;
-        id<MTLBuffer> dest_buffer = find_range(state, dest, n, &dest_offset);
-        id<MTLBuffer> src_buffer = find_range(state, src, n, &src_offset);
+        MetalCommand command;
+        command.kind = MetalCommand::COPY;
+        command.size = n;
 
-        const bool words = dest_offset % 4 == 0 && src_offset % 4 == 0 && n % 4 == 0;
-        const bool overlap = dest_buffer == src_buffer && dest_offset < src_offset + n && src_offset < dest_offset + n;
+        id<MTLBuffer> dest_buffer = find_range(state, dest, n, &command.offset);
+        id<MTLBuffer> src_buffer = find_range(state, src, n, &command.source_offset);
+
+        const bool words = command.offset % 4 == 0 && command.source_offset % 4 == 0 && n % 4 == 0;
+        const bool overlap = dest_buffer == src_buffer && command.offset < command.source_offset + n
+            && command.source_offset < command.offset + n;
         if (!dest_buffer || !src_buffer || !words || overlap) {
-            if (!wp_metal_synchronize())
+            if (!wait_for_host(state, "copy"))
                 return false;
             memmove(dest, src, n);
             return true;
         }
 
-        std::lock_guard<std::mutex> lock(state->mutex);
-        id<MTLBlitCommandEncoder> encoder = begin_blit(state);
-        [encoder copyFromBuffer:src_buffer sourceOffset:src_offset toBuffer:dest_buffer destinationOffset:dest_offset size:n];
-        [encoder endEncoding];
-        [state->open_buffers addObject:src_buffer];
-        [state->open_buffers addObject:dest_buffer];
-        commit_if_due(state);
+        command.buffers.push_back(dest_buffer);
+        command.buffers.push_back(src_buffer);
+        submit(state, std::move(command));
         return true;
     }
 }
@@ -520,27 +658,30 @@ bool wp_metal_launch_kernel(
     }
 
     @autoreleasepool {
-        id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)kernel;
+        MetalCommand command;
+        command.kind = MetalCommand::KERNEL;
+        command.pipeline = (__bridge id<MTLComputePipelineState>)kernel;
+        command.threads = dim;
 
         // The threads of a block cooperate through threadgroup memory and barriers, so a block is a threadgroup.
-        NSUInteger group_size = threadgroup_size(pipeline);
+        command.group_size = threadgroup_size(command.pipeline);
         if (block_dim > 1) {
-            if ((NSUInteger)block_dim > pipeline.maxTotalThreadsPerThreadgroup) {
+            if ((NSUInteger)block_dim > command.pipeline.maxTotalThreadsPerThreadgroup) {
                 wp::set_error_string(
                     "block_dim=%d exceeds the %lu threads that a threadgroup of this kernel can have", block_dim,
-                    (unsigned long)pipeline.maxTotalThreadsPerThreadgroup
+                    (unsigned long)command.pipeline.maxTotalThreadsPerThreadgroup
                 );
                 return false;
             }
-            group_size = (NSUInteger)block_dim;
+            command.group_size = (NSUInteger)block_dim;
         }
 
         // Rewrite the host addresses in a copy of the arguments with the addresses the GPU uses.
-        std::vector<uint8_t> gpu_args((const uint8_t*)args, (const uint8_t*)args + args_size);
-        std::vector<id<MTLBuffer>> used;
+        command.bounds.assign((const uint8_t*)bounds, (const uint8_t*)bounds + bounds_size);
+        command.args.assign((const uint8_t*)args, (const uint8_t*)args + args_size);
         for (int i = 0; i < pointer_count; ++i) {
             uint64_t address;
-            memcpy(&address, gpu_args.data() + pointer_offsets[i], sizeof(address));
+            memcpy(&address, command.args.data() + pointer_offsets[i], sizeof(address));
             if (!address)
                 continue;
 
@@ -552,45 +693,69 @@ bool wp_metal_launch_kernel(
                 );
                 return false;
             }
-            memcpy(gpu_args.data() + pointer_offsets[i], &gpu_address, sizeof(gpu_address));
+            memcpy(command.args.data() + pointer_offsets[i], &gpu_address, sizeof(gpu_address));
 
             bool seen = false;
-            for (id<MTLBuffer> b : used)
+            for (id<MTLBuffer> b : command.buffers)
                 seen = seen || b == buffer;
             if (!seen)
-                used.push_back(buffer);
+                command.buffers.push_back(buffer);
         }
 
         // The entry point always declares the argument buffer, so bind one even without arguments.
-        if (gpu_args.empty())
-            gpu_args.resize(8);
-
-        std::lock_guard<std::mutex> lock(state->mutex);
-        begin_commands(state);
-        if (!state->compute)
-            state->compute = [state->open computeCommandEncoder];
-
-        id<MTLComputeCommandEncoder> encoder = state->compute;
-        [encoder setComputePipelineState:pipeline];
-        [encoder setBytes:bounds length:bounds_size atIndex:0];
-        if (gpu_args.size() <= INLINE_ARGS_MAX_BYTES) {
-            [encoder setBytes:gpu_args.data() length:gpu_args.size() atIndex:1];
-        } else {
-            id<MTLBuffer> args_buffer = [state->device newBufferWithBytes:gpu_args.data()
-                                                                    length:gpu_args.size()
-                                                                   options:MTLResourceStorageModeShared];
-            [encoder setBuffer:args_buffer offset:0 atIndex:1];
-            [state->open_buffers addObject:args_buffer];
+        if (command.args.empty())
+            command.args.resize(8);
+        if (command.args.size() > INLINE_ARGS_MAX_BYTES) {
+            command.args_buffer = [state->device newBufferWithBytes:command.args.data()
+                                                             length:command.args.size()
+                                                            options:MTLResourceStorageModeShared];
         }
 
-        // Buffers reached through addresses in the arguments are not bound, so declare them.
-        for (id<MTLBuffer> buffer : used) {
-            [encoder useResource:buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-            [state->open_buffers addObject:buffer];
-        }
-
-        [encoder dispatchThreads:MTLSizeMake(dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(group_size, 1, 1)];
-        commit_if_due(state);
+        submit(state, std::move(command));
         return true;
+    }
+}
+
+void* wp_metal_capture_begin()
+{
+    MetalState* state = metal_state();
+    if (!state)
+        return nullptr;
+
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->capture = new MetalGraph();
+    return state->capture;
+}
+
+void wp_metal_capture_end()
+{
+    if (MetalState* state = metal_state()) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->capture = nullptr;
+    }
+}
+
+// Queues the commands of a graph like the launches, fills and copies that it recorded.
+bool wp_metal_graph_launch(void* graph)
+{
+    MetalState* state = metal_state();
+    if (!state || !graph) {
+        wp::set_error_string("Metal is not available");
+        return false;
+    }
+
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        for (const MetalCommand& command : ((MetalGraph*)graph)->commands)
+            encode(state, command);
+        return true;
+    }
+}
+
+// Commands of the graph that are queued keep the buffers that they use.
+void wp_metal_graph_destroy(void* graph)
+{
+    @autoreleasepool {
+        delete (MetalGraph*)graph;
     }
 }

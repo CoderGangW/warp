@@ -5916,6 +5916,9 @@ class MetalAllocator:
     which is what :func:`warp.empty` promises. Kernels of that array run before kernels of the
     next one, because launches run in order.
 
+    A graph runs its kernels again whenever it is launched, so a buffer that was allocated while
+    the graph was captured is not handed out again before the graph is destroyed.
+
     Attributes:
         idle_limit: Bytes of freed buffers to keep, a quarter of the system's memory unless
           set. Buffers beyond that are released, those of the sizes that were not used for
@@ -5934,6 +5937,8 @@ class MetalAllocator:
         self.idle_bytes = 0
         # size in bytes -> addresses of the idle buffers, least recently used size first
         self._idle = collections.OrderedDict()
+        # address -> weak reference to the graph whose capture allocated the buffer
+        self._captured = {}
         # Never waited for: the garbage collector may free an array while this thread is
         # inside the lock, and a buffer that cannot enter the pool then is simply released.
         self._lock = threading.Lock()
@@ -5957,9 +5962,19 @@ class MetalAllocator:
             ptr = runtime.core.wp_metal_alloc(size_in_bytes)
         if not ptr:
             raise RuntimeError(f"Failed to allocate {size_in_bytes} bytes on device '{self.device}'")
+        graph = self.device.captures.get(None)
+        if graph is not None:
+            self._captured[ptr] = weakref.ref(graph)
         return ptr
 
     def deallocate(self, ptr, size_in_bytes):
+        graph = self._captured.pop(ptr, None) if self._captured else None
+        graph = graph and graph()
+        if graph is not None:
+            # the graph, which returns the buffer when it is destroyed, may still be launched
+            graph._metal_buffers.append((ptr, size_in_bytes))
+            return
+
         if size_in_bytes <= self.idle_limit and self._lock.acquire(blocking=False):
             try:
                 self._idle.setdefault(size_in_bytes, []).append(ptr)
@@ -6501,7 +6516,7 @@ class Device:
         self._stream = None
         self.null_stream = None
 
-        # maps streams to started graph captures
+        # maps streams to started graph captures; a Metal device has no streams and uses the key None
         self.captures = {}
 
         self.context_guard = ContextGuard(self)
@@ -6539,11 +6554,11 @@ class Device:
                 def memset(ptr, value, size):
                     # the GPU fills the memory, in order with the kernels that were launched
                     if not runtime.core.wp_metal_memset(ptr, value, size):
-                        raise RuntimeError(f"Failed to synchronize device {self}: {runtime.get_error_string()}")
+                        raise RuntimeError(f"Failed to fill memory on device {self}: {runtime.get_error_string()}")
 
                 def memtile(ptr, value_ptr, value_size, count):
                     if not runtime.core.wp_metal_memtile(ptr, value_ptr, value_size, count):
-                        raise RuntimeError(f"Failed to synchronize device {self}: {runtime.get_error_string()}")
+                        raise RuntimeError(f"Failed to fill memory on device {self}: {runtime.get_error_string()}")
 
                 self.memset = memset
                 self.memtile = memtile
@@ -6671,8 +6686,11 @@ class Device:
         """A boolean indicating whether this device is currently capturing a graph.
 
         For CUDA devices this reflects CUDA stream capture; for the CPU device it reflects
-        an active CPU graph capture (which uses APIC recording, not a CUDA stream).
+        an active CPU graph capture (which uses APIC recording, not a CUDA stream); for a
+        Metal device it reflects a capture started with :func:`capture_begin`.
         """
+        if self.is_metal:
+            return bool(self.captures)
         if self.is_cuda and self.stream is not None:
             # There is no CUDA API to check if graph capture was started on a device, so we
             # can't tell if a capture was started by external code on a different stream.
@@ -7092,6 +7110,10 @@ class Graph:
         self._native_graph: ctypes.c_void_p | None = None  # APICGraph*
         self._params: dict = {}  # name -> {"size": int}
 
+        # Metal: (address, size) of the buffers that were allocated during the capture and freed
+        # since. The graph's kernels still use them, so the allocator gets them back with the graph.
+        self._metal_buffers: list[tuple[int, int]] = []
+
     def __del__(self):
         try:
             # Clean up APIC capture state
@@ -7125,6 +7147,15 @@ class Graph:
             return
 
         if not hasattr(self, "graph") or not self.graph:
+            return
+
+        if self.device.is_metal:
+            try:
+                runtime.core.wp_metal_graph_destroy(self.graph)
+                for ptr, size_in_bytes in self._metal_buffers:
+                    self.device.default_allocator.deallocate(ptr, size_in_bytes)
+            except (TypeError, AttributeError):
+                pass
             return
 
         try:
@@ -9230,6 +9261,14 @@ class Runtime:
                 ctypes.c_int,
             ]
             self.core.wp_metal_launch_kernel.restype = ctypes.c_bool
+            self.core.wp_metal_capture_begin.argtypes = []
+            self.core.wp_metal_capture_begin.restype = ctypes.c_void_p
+            self.core.wp_metal_capture_end.argtypes = []
+            self.core.wp_metal_capture_end.restype = None
+            self.core.wp_metal_graph_launch.argtypes = [ctypes.c_void_p]
+            self.core.wp_metal_graph_launch.restype = ctypes.c_bool
+            self.core.wp_metal_graph_destroy.argtypes = [ctypes.c_void_p]
+            self.core.wp_metal_graph_destroy.restype = None
 
             self.core.wp_init.argtypes = [ctypes.c_char_p]
             self.core.wp_init.restype = ctypes.c_int
@@ -11912,7 +11951,7 @@ def _launch_metal(kernel, hooks, params, bounds, device, block_dim):
     ):
         raise RuntimeError(f"Error launching kernel '{kernel.key}' on device '{device}': {runtime.get_error_string()}")
 
-    if _METAL_SYNCHRONOUS:
+    if _METAL_SYNCHRONOUS and not device.captures:
         _synchronize_host_memory(device)
 
 
@@ -13402,8 +13441,20 @@ def _synchronize_host_memory(device):
 
     Arrays on the Metal device live in memory that the host accesses directly, and launches
     there do not wait for the GPU. Every host operation on such memory calls this first.
+
+    Raises:
+        RuntimeError: If graph capture is active on the device. A capture records kernels
+            without running them, so the host would find memory that they have yet to write,
+            and what the host does to it would not be part of the graph.
     """
-    if device.is_metal and not runtime.core.wp_metal_synchronize():
+    if not device.is_metal:
+        return
+    if device.captures:
+        raise RuntimeError(
+            f"Cannot synchronize device {device} while graph capture is active: host code reads and writes "
+            "the arrays of the device only outside a capture"
+        )
+    if not runtime.core.wp_metal_synchronize():
         raise RuntimeError(f"Failed to synchronize device {device}: {runtime.get_error_string()}")
 
 
@@ -13456,7 +13507,7 @@ def synchronize_device(device: DeviceLike = None):
         device: Device to synchronize.
 
     Raises:
-        RuntimeError: If graph capture is active on the device, or if CUDA reports an
+        RuntimeError: If graph capture is active on the device, or if the device reports an
             error from outstanding work.
     """
 
@@ -14277,6 +14328,16 @@ def _raise_if_cpu_capturing(device: Device, op_name: str) -> None:
         )
 
 
+def _raise_if_metal_capturing(device: Device, op_name: str) -> None:
+    """Raise :exc:`NotImplementedError` if a graph capture is recording on the Metal ``device``.
+
+    The capture records what the GPU is to do. An operation that needs the host would run once, at record
+    time, on memory that the recorded kernels have yet to write.
+    """
+    if device.is_metal and device.captures:
+        raise NotImplementedError(f"{op_name} cannot be recorded during graph capture on device '{device}'")
+
+
 def capture_begin(
     device: DeviceLike = None,
     stream: Stream | None = None,
@@ -14290,7 +14351,12 @@ def capture_begin(
     Records supported Warp operations subsequently issued on the selected
     device. On CUDA devices, the CUDA driver captures operations into a CUDA
     graph. On CPU devices, operations are recorded into an API Capture (APIC)
-    operation stream, which :func:`capture_launch` replays in C++.
+    operation stream, which :func:`capture_launch` replays in C++. On Metal
+    devices, kernel launches, fills, and copies are recorded as the commands
+    that :func:`capture_launch` hands to the GPU. Operations that the host
+    performs on arrays of a Metal device, such as ``array.numpy()``,
+    :func:`capture_if`, and :func:`capture_while`, raise an error during the
+    capture.
 
     If ``apic=True``, APIC recording is also performed alongside CUDA graph
     capture, and the result can be serialized to a ``.wrp`` file via
@@ -14298,7 +14364,7 @@ def capture_begin(
     there) beyond gating whether :func:`capture_save` is allowed.
 
     Args:
-        device: The device to capture on (CUDA or CPU).
+        device: The device to capture on.
         stream: The CUDA stream to capture on (CUDA only).
         force_module_load: Whether to force loading of all kernels before capture.
           In general it is better to use :func:`~warp.load_module()` to selectively load kernels.
@@ -14312,7 +14378,7 @@ def capture_begin(
         apic: Whether to allow :func:`capture_save` on the captured graph. On
           CUDA this also enables APIC operation-stream recording during the
           capture; on CPU, recording happens regardless because it is the only
-          replay mechanism.
+          replay mechanism. Not supported on Metal devices.
         capture_mode: The :class:`~warp.CaptureMode` (i.e.
           ``cudaStreamCaptureMode``) used when Warp opens the capture.
           Defaults to :attr:`CaptureMode.THREAD_LOCAL`. Use
@@ -14328,11 +14394,21 @@ def capture_begin(
         device = runtime.get_device(device)
 
     # Reject nested captures
-    if runtime._apic_capture is not None:
+    if runtime._apic_capture is not None or (runtime.metal_device is not None and runtime.metal_device.captures):
         raise RuntimeError("Graph capture already in progress")
 
+    # ---- Metal capture path ----
     if device.is_metal:
-        raise RuntimeError(f"Graph capture is not supported on device '{device}'")
+        if apic or external:
+            raise RuntimeError(f"Graph capture on device '{device}' supports neither apic=True nor external=True")
+
+        if force_module_load:
+            force_load(device)
+
+        graph = Graph(device)
+        graph.graph = ctypes.c_void_p(runtime.core.wp_metal_capture_begin())
+        device.captures[None] = graph
+        return
 
     # ---- CPU capture path ----
     if device.is_cpu:
@@ -14445,6 +14521,12 @@ def capture_end(device: DeviceLike = None, stream: Stream | None = None) -> Grap
         device = stream.device
     else:
         device = runtime.get_device(device)
+        if device.is_metal:
+            graph = device.captures.pop(None, None)
+            if graph is None:
+                raise RuntimeError(f"Graph capture is not active on device '{device}'")
+            runtime.core.wp_metal_capture_end()
+            return graph
         if not device.is_cuda:
             raise RuntimeError("Must be a CUDA device")
         stream = device.stream
@@ -14775,6 +14857,7 @@ def capture_if(
         raise TypeError("Condition must be a Warp array of int32 with a single element")
 
     device = condition.device
+    _raise_if_metal_capturing(device, "capture_if()")
 
     # determine the stream and whether a graph capture is active
     if device.is_cuda:
@@ -15005,6 +15088,7 @@ def capture_while(condition: warp.array[int], while_body: Callable | Graph, stre
         raise TypeError("Condition must be a Warp array of int32 with a single element")
 
     device = condition.device
+    _raise_if_metal_capturing(device, "capture_while()")
 
     # determine the stream and whether a graph capture is active
     if device.is_cuda:
@@ -15181,6 +15265,8 @@ def capture_launch(graph: Graph, stream: Stream | None = None):
 
     For CUDA graphs, this launches via ``cudaGraphLaunch()``.
     For CPU graphs, this replays recorded operations in a C++ loop inside Warp.
+    For Metal graphs, this hands the recorded commands to the GPU and returns
+    without waiting for them, like the launches that were recorded.
 
     Args:
         graph: A :class:`Graph` returned by :func:`~warp.capture_end()` or
@@ -15188,10 +15274,23 @@ def capture_launch(graph: Graph, stream: Stream | None = None):
         stream: A :class:`Stream` to launch the graph on (CUDA only)
 
     Raises:
-        RuntimeError: If ``graph`` is a CPU graph and a CPU graph capture is
-          recording, or if the launch fails, for example when a CUDA graph is
-          launched on a stream that is being captured.
+        RuntimeError: If ``graph`` is a CPU or Metal graph and a graph capture
+          is recording on its device, or if the launch fails, for example when
+          a CUDA graph is launched on a stream that is being captured.
     """
+
+    # ---- Metal graph path ----
+    if graph.device.is_metal:
+        if graph.device.captures:
+            raise RuntimeError(
+                f"Cannot launch a graph during a graph capture on device '{graph.device}'; "
+                "launch it outside the capture or issue its operations inside the capture."
+            )
+        if not runtime.core.wp_metal_graph_launch(graph.graph):
+            raise RuntimeError(f"Graph launch error: {runtime.get_error_string()}")
+        if _METAL_SYNCHRONOUS:
+            _synchronize_host_memory(graph.device)
+        return
 
     if graph.device.is_cpu and _get_apic_capture_for_device(graph.device) is not None:
         # Replaying here would re-record the graph through the capture hooks,
@@ -15716,6 +15815,12 @@ def _apic_wrap_loaded_graph(native_graph, device: Device) -> Graph:
     return graph
 
 
+def _raise_if_metal_loading(device: Device) -> None:
+    """Raise :exc:`RuntimeError` for a Metal ``device``, whose graphs are captured but not saved."""
+    if device.is_metal:
+        raise RuntimeError(f"Loading a saved graph is not supported on device '{device}'")
+
+
 def capture_load(path: str, device: DeviceLike = None) -> Graph:
     """Load a serialized graph from a ``.wrp`` file.
 
@@ -15735,6 +15840,7 @@ def capture_load(path: str, device: DeviceLike = None) -> Graph:
         A :class:`Graph` object that can be launched with :func:`capture_launch`.
     """
     device = get_device(device)
+    _raise_if_metal_loading(device)
     wrp_path = path if path.endswith(".wrp") else path + ".wrp"
 
     device_type = 1 if device.is_cpu else 0
@@ -15817,6 +15923,7 @@ def capture_load_from_bytes(
     from warp._src.apic.types import APICModuleBytes  # noqa: PLC0415
 
     device = get_device(device)
+    _raise_if_metal_loading(device)
 
     if modules is None:
         modules = {}

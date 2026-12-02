@@ -2362,11 +2362,11 @@ class ScopedCapture:
     """Context manager to capture a sequence of operations into a graph.
 
     Captures supported Warp operations for later replay with reduced launch
-    overhead. Works on both CPU and CUDA devices. The captured graph is
+    overhead. Works on CPU, CUDA, and Metal devices. The captured graph is
     available as the ``graph`` attribute after exiting the context.
 
     Args:
-        device: Device on which to capture operations (CPU or CUDA).
+        device: Device on which to capture operations.
         stream: Stream on which to capture operations (CUDA only).
         force_module_load: If ``True``, force all modules to load before capture begins.
         external: If ``True``, indicates an external CUDA graph capture is already active.

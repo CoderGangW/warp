@@ -1456,5 +1456,9 @@ WP_API bool wp_metal_launch_kernel(
 {
     return false;
 }
+WP_API void* wp_metal_capture_begin() { return NULL; }
+WP_API void wp_metal_capture_end() { }
+WP_API bool wp_metal_graph_launch(void* graph) { return false; }
+WP_API void wp_metal_graph_destroy(void* graph) { }
 
 #endif  // !WP_ENABLE_METAL

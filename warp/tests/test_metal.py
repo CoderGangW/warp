@@ -1287,8 +1287,8 @@ class TestMetal(unittest.TestCase):
                     # filled by the GPU, in order with the launches
                     x.zero_()
                 elif step % 40 == 20:
-                    # filled and copied by the GPU too, except for the bytes that are not whole
-                    # words, which the host fills after it has waited for the launches
+                    # filled and copied by the GPU too, the bytes that are not whole words by a
+                    # kernel that writes bytes
                     x.fill_(2.0)
                     wp.copy(y, x)
                     odd.fill_(3)
@@ -1302,7 +1302,7 @@ class TestMetal(unittest.TestCase):
             np.testing.assert_array_equal(metal_output, cpu_output)
 
     def test_fills_and_copies(self):
-        """Fills and copies of whole words run on the GPU in order with the launches, and the host does the others."""
+        """Fills, and copies of whole words, run on the GPU in order with the launches, and the host copies the rest."""
 
         def run(device):
             x = wp.zeros(N, dtype=float, device=device)
@@ -1316,12 +1316,14 @@ class TestMetal(unittest.TestCase):
             shorts = wp.zeros(10, dtype=wp.int16, device=device)
             # two values make a word
             shorts.fill_(-3)
-            # a range that starts inside a word
+            # a range that starts inside a word, which is filled in bytes
             shorts[1:].fill_(7)
             vectors = wp.full(5, wp.vec3(1.0, 2.0, 3.0), dtype=wp.vec3, device=device)
             wide = wp.full(6, 2**40 + 7, dtype=wp.uint64, device=device)
             flags = wp.full(12, True, dtype=wp.bool, device=device)
             odd = wp.full(7, 3, dtype=wp.int8, device=device)
+            # a range that starts at an odd byte
+            odd[3:].fill_(-1)
             # four values make three words
             triples = wp.full(8, wp.vec3ub(1, 2, 3), dtype=wp.vec3ub, device=device)
             arrays = [x, y, shorts, vectors, wide, flags, odd, triples, wp.clone(vectors), wp.clone(odd)]
@@ -1438,6 +1440,97 @@ class TestMetal(unittest.TestCase):
         finally:
             allocator.idle_limit = limit
 
+    def test_graph_capture(self):
+        """A capture records launches, fills and copies without running them, and every launch of the graph does."""
+        device = wp.get_device("metal")
+        allocator = device.default_allocator
+        gc.collect()
+        allocator.release_idle()
+
+        x = wp.zeros(N, dtype=float, device=device)
+        total = wp.zeros(N, dtype=float, device=device)
+        last = wp.zeros(N, dtype=float, device=device)
+        with wp.ScopedCapture(device=device) as capture:
+            self.assertTrue(device.is_capturing)
+            wp.launch(increment_kernel, dim=N, inputs=[x, 1.0], device=device)
+            # every launch of the graph fills the arrays that the capture makes
+            scratch = wp.zeros(N, dtype=float, device=device)
+            wp.launch(accumulate_kernel, dim=N, inputs=[x, scratch], device=device)
+            wp.launch(accumulate_kernel, dim=N, inputs=[scratch, total], device=device)
+            half = wp.full(N, 0.5, dtype=float, device=device)
+            wp.launch(accumulate_kernel, dim=N, inputs=[half, total], device=device)
+            wp.copy(last, total)
+            del scratch, half
+        self.assertFalse(device.is_capturing)
+        np.testing.assert_array_equal(x.numpy(), 0.0)
+
+        # the graph keeps the buffers of its two arrays: it would overwrite an array that got one of them
+        self.assertEqual(allocator.idle_bytes, 0)
+        other = wp.full(N, 7.0, dtype=float, device=device)
+        for _ in range(3):
+            wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(x.numpy(), 3.0)
+        np.testing.assert_array_equal(total.numpy(), 7.5)
+        np.testing.assert_array_equal(last.numpy(), 7.5)
+        np.testing.assert_array_equal(other.numpy(), 7.0)
+
+        del capture
+        self.assertEqual(allocator.idle_bytes, 2 * x.capacity)
+
+    def test_graph_capture_rejects_host_operations(self):
+        """A capture records what the GPU is to do, and operations that need the host say that it cannot."""
+        device = wp.get_device("metal")
+        x = wp.zeros(N, dtype=float, device=device)
+        odd = wp.zeros(7, dtype=wp.int8, device=device)
+        # values of more bytes than a command takes
+        large = wp.zeros(2, dtype=wp.types.vector(1025, float), device=device)
+        condition = wp.ones(1, dtype=int, device=device)
+        with wp.ScopedCapture(device=device) as first:
+            wp.launch(increment_kernel, dim=N, inputs=[x, 1.0], device=device)
+            # bytes that are not whole words are recorded too
+            odd.fill_(3)
+            with self.assertRaisesRegex(RuntimeError, "while graph capture is active"):
+                x.numpy()
+            with self.assertRaisesRegex(RuntimeError, "while graph capture is active"):
+                wp.synchronize_device(device)
+            with self.assertRaisesRegex(RuntimeError, "cannot record this fill"):
+                large.fill_(1.0)
+            with self.assertRaisesRegex(RuntimeError, "cannot record this copy"):
+                wp.copy(x, x, dest_offset=1, count=N - 1)
+            with self.assertRaisesRegex(NotImplementedError, r"capture_while\(\) cannot be recorded"):
+                wp.capture_while(condition, lambda: None)
+            with self.assertRaisesRegex(NotImplementedError, r"capture_if\(\) cannot be recorded"):
+                wp.capture_if(condition, on_true=lambda: None)
+            with self.assertRaisesRegex(RuntimeError, "already in progress"):
+                wp.capture_begin(device=device)
+        with wp.ScopedCapture(device=device):
+            with self.assertRaisesRegex(RuntimeError, "Cannot launch a graph"):
+                wp.capture_launch(first.graph)
+        with self.assertRaisesRegex(RuntimeError, "apic=True"):
+            wp.capture_begin(device=device, apic=True)
+        with self.assertRaisesRegex(RuntimeError, "not active"):
+            wp.capture_end(device=device)
+        with self.assertRaisesRegex(RuntimeError, "saved graph"):
+            wp.capture_load("graph.wrp", device=device)
+        with self.assertRaisesRegex(RuntimeError, "saved graph"):
+            wp.capture_load_from_bytes(b"", device=device)
+
+        # the graph holds what was recorded around the rejected operations
+        np.testing.assert_array_equal(odd.numpy(), 0)
+        wp.capture_launch(first.graph)
+        np.testing.assert_array_equal(x.numpy(), 1.0)
+        np.testing.assert_array_equal(odd.numpy(), 3)
+        np.testing.assert_array_equal(large.numpy(), 0.0)
+
+    def test_graph_in_loop(self):
+        """Outside a capture, ``wp.capture_while()`` launches a graph until the condition that it writes is zero."""
+        remaining = wp.array([5], dtype=int, device="metal")
+        runs = wp.zeros(1, dtype=int, device="metal")
+        with wp.ScopedCapture(device="metal") as capture:
+            wp.launch(countdown_kernel, dim=1, inputs=[remaining, runs], device="metal")
+        wp.capture_while(remaining, capture.graph)
+        np.testing.assert_array_equal(runs.numpy(), [5])
+
     def test_unsupported_large_matrix(self):
         """The GPU compiler mishandles thread-local arrays above a size, so larger vectors and matrices are rejected."""
         x = wp.zeros(4, dtype=mat77, device="metal")
@@ -1461,10 +1554,6 @@ class TestMetal(unittest.TestCase):
         x = wp.zeros(4, dtype=float, device="metal", requires_grad=True)
         with self.assertRaisesRegex(RuntimeError, "backward .* not supported"):
             wp.launch(double_in_place_kernel, dim=4, inputs=[x], adj_inputs=[x.grad], adjoint=True, device="metal")
-
-    def test_unsupported_graph_capture(self):
-        with self.assertRaisesRegex(RuntimeError, "Graph capture is not supported"):
-            wp.capture_begin(device="metal")
 
     def test_unsupported_launch_size(self):
         """A grid with more threads than Metal can index is rejected before it runs."""

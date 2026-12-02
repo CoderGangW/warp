@@ -1052,5 +1052,12 @@ WP_API bool wp_metal_launch_kernel(
     int pointer_count,
     int block_dim
 );
+// Starts a graph, which records the launches, fills and copies that follow instead of the GPU running them,
+// until wp_metal_capture_end(). Fills and copies that the host would do fail meanwhile.
+WP_API void* wp_metal_capture_begin();
+WP_API void wp_metal_capture_end();
+// Queues what the graph recorded, without waiting for it to run.
+WP_API bool wp_metal_graph_launch(void* graph);
+WP_API void wp_metal_graph_destroy(void* graph);
 
 }  // extern "C"
