@@ -14662,6 +14662,7 @@ def capture_if(
             warp.synchronize_stream(stream)
             condition_value = bool(ctypes.cast(condition_host.ptr, ctypes.POINTER(ctypes.c_int32)).contents)
         else:
+            _synchronize_host_memory(device)
             condition_value = bool(ctypes.cast(condition.ptr, ctypes.POINTER(ctypes.c_int32)).contents)
 
         if condition_value:
@@ -14890,6 +14891,7 @@ def capture_while(condition: warp.array[int], while_body: Callable | Graph, stre
                 warp.synchronize_stream(stream)
                 condition_value = bool(ctypes.cast(condition_host.ptr, ctypes.POINTER(ctypes.c_int32)).contents)
             else:
+                _synchronize_host_memory(device)
                 condition_value = bool(ctypes.cast(condition.ptr, ctypes.POINTER(ctypes.c_int32)).contents)
 
             if condition_value:

@@ -359,6 +359,12 @@ def tile_matmul_kernel(a: wp.array3d[float], b: wp.array3d[float], out: wp.array
 
 
 @wp.kernel
+def countdown_kernel(remaining: wp.array[int], runs: wp.array[int]):
+    remaining[0] = remaining[0] - 1
+    runs[0] = runs[0] + 1
+
+
+@wp.kernel
 def increment_kernel(x: wp.array[float], step: float):
     i = wp.tid()
     x[i] = x[i] + step
@@ -1022,6 +1028,33 @@ class TestMetal(unittest.TestCase):
             return [x.numpy(), y.numpy(), total.numpy(), odd.numpy(), np.array(sums)]
 
         cpu, metal = run_on_cpu_and_metal(run)
+        for cpu_output, metal_output in zip(cpu, metal, strict=True):
+            np.testing.assert_array_equal(metal_output, cpu_output)
+
+    def test_conditions_wait_for_kernels(self):
+        """``wp.capture_while()`` and ``wp.capture_if()`` read a condition that queued kernels still have to write."""
+
+        def run(device):
+            remaining = wp.array([20], dtype=int, device=device)
+            runs = wp.zeros(1, dtype=int, device=device)
+            launches = []
+
+            def countdown():
+                # a loop that reads the condition too early runs past zero and never ends
+                launches.append(None)
+                self.assertLessEqual(len(launches), 21)
+                wp.launch(countdown_kernel, dim=1, inputs=[remaining, runs], device=device)
+
+            wp.capture_while(remaining, countdown)
+            # the condition is zero here, and the next launch makes it nonzero
+            countdown()
+            branches = []
+            wp.capture_if(remaining, on_true=lambda: branches.append(1), on_false=lambda: branches.append(0))
+            return [runs.numpy(), np.array(branches)]
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        np.testing.assert_array_equal(metal[0], [21])
+        np.testing.assert_array_equal(metal[1], [1])
         for cpu_output, metal_output in zip(cpu, metal, strict=True):
             np.testing.assert_array_equal(metal_output, cpu_output)
 
