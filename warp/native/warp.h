@@ -1031,6 +1031,8 @@ WP_API void* wp_metal_alloc(size_t s);
 WP_API void wp_metal_free(void* ptr);
 WP_API bool wp_metal_synchronize();
 WP_API bool wp_metal_memset(void* dest, int value, size_t n);
+WP_API bool wp_metal_memtile(void* dest, const void* value, size_t value_size, size_t count);
+WP_API bool wp_metal_memcpy(void* dest, const void* src, size_t n);
 WP_API void* wp_metal_load_module(const char* source_path, int fast_math);
 WP_API void wp_metal_unload_module(void* module);
 // The returned kernel is owned by the module and released with it.

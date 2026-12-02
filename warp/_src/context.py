@@ -6508,8 +6508,8 @@ class Device:
                         raise RuntimeError(f"Failed to synchronize device {self}: {runtime.get_error_string()}")
 
                 def memtile(ptr, value_ptr, value_size, count):
-                    _synchronize_host_memory(self)
-                    runtime.core.wp_memtile_host(ptr, value_ptr, value_size, count)
+                    if not runtime.core.wp_metal_memtile(ptr, value_ptr, value_size, count):
+                        raise RuntimeError(f"Failed to synchronize device {self}: {runtime.get_error_string()}")
 
                 self.memset = memset
                 self.memtile = memtile
@@ -9172,6 +9172,10 @@ class Runtime:
             self.core.wp_metal_synchronize.restype = ctypes.c_bool
             self.core.wp_metal_memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
             self.core.wp_metal_memset.restype = ctypes.c_bool
+            self.core.wp_metal_memtile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            self.core.wp_metal_memtile.restype = ctypes.c_bool
+            self.core.wp_metal_memcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+            self.core.wp_metal_memcpy.restype = ctypes.c_bool
             self.core.wp_metal_load_module.argtypes = [ctypes.c_char_p, ctypes.c_int]
             self.core.wp_metal_load_module.restype = ctypes.c_void_p
             self.core.wp_metal_unload_module.argtypes = [ctypes.c_void_p]
@@ -15981,8 +15985,12 @@ def copy(
     if count == 0:
         return
 
-    _synchronize_host_memory(src.device)
-    _synchronize_host_memory(dest.device)
+    # The GPU copies between contiguous arrays of the Metal device, in order with the kernels
+    # that were launched. Every other copy that involves the device is done by the host.
+    metal_copy = src.device.is_metal and dest.device.is_metal and src.is_contiguous and dest.is_contiguous
+    if not metal_copy:
+        _synchronize_host_memory(src.device)
+        _synchronize_host_memory(dest.device)
 
     # figure out the stream for the copy
     if stream is None:
@@ -16125,6 +16133,8 @@ def copy(
                 result = runtime.core.wp_memcpy_d2h(
                     src.device.context, dst_ptr, src_ptr, bytes_to_copy, stream.cuda_stream
                 )
+            elif metal_copy:
+                result = runtime.core.wp_metal_memcpy(dst_ptr, src_ptr, bytes_to_copy)
             else:
                 result = runtime.core.wp_memcpy_h2h(dst_ptr, src_ptr, bytes_to_copy)
 

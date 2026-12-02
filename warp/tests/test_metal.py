@@ -1131,7 +1131,8 @@ class TestMetal(unittest.TestCase):
                     # filled by the GPU, in order with the launches
                     x.zero_()
                 elif step % 40 == 20:
-                    # filled and copied by the host, which waits for the launches first
+                    # filled and copied by the GPU too, except for the bytes that are not whole
+                    # words, which the host fills after it has waited for the launches
                     x.fill_(2.0)
                     wp.copy(y, x)
                     odd.fill_(3)
@@ -1143,6 +1144,42 @@ class TestMetal(unittest.TestCase):
         cpu, metal = run_on_cpu_and_metal(run)
         for cpu_output, metal_output in zip(cpu, metal, strict=True):
             np.testing.assert_array_equal(metal_output, cpu_output)
+
+    def test_fills_and_copies(self):
+        """Fills and copies of whole words run on the GPU in order with the launches, and the host does the others."""
+
+        def run(device):
+            x = wp.zeros(N, dtype=float, device=device)
+            wp.launch(increment_kernel, dim=N, inputs=[x, 1.0], device=device)
+            y = wp.full(N, 2.5, dtype=float, device=device)
+            wp.copy(y, x, dest_offset=N // 2, count=N // 4)
+            wp.launch(increment_kernel, dim=N, inputs=[y, 1.0], device=device)
+            # between two ranges of one array
+            wp.copy(y, y, dest_offset=3 * N // 4, count=N // 4)
+
+            shorts = wp.zeros(10, dtype=wp.int16, device=device)
+            # two values make a word
+            shorts.fill_(-3)
+            # a range that starts inside a word
+            shorts[1:].fill_(7)
+            vectors = wp.full(5, wp.vec3(1.0, 2.0, 3.0), dtype=wp.vec3, device=device)
+            wide = wp.full(6, 2**40 + 7, dtype=wp.uint64, device=device)
+            flags = wp.full(12, True, dtype=wp.bool, device=device)
+            odd = wp.full(7, 3, dtype=wp.int8, device=device)
+            # four values make three words
+            triples = wp.full(8, wp.vec3ub(1, 2, 3), dtype=wp.vec3ub, device=device)
+            arrays = [x, y, shorts, vectors, wide, flags, odd, triples, wp.clone(vectors), wp.clone(odd)]
+            return [a.numpy() for a in arrays]
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        for cpu_output, metal_output in zip(cpu, metal, strict=True):
+            np.testing.assert_array_equal(metal_output, cpu_output)
+
+        # ranges of one array that overlap are copied as if through a temporary
+        data = np.arange(16, dtype=np.float32)
+        a = wp.array(data, dtype=float, device="metal")
+        wp.copy(a, a, dest_offset=1, count=15)
+        np.testing.assert_array_equal(a.numpy(), np.concatenate((data[:1], data[:15])))
 
     def test_conditions_wait_for_kernels(self):
         """``wp.capture_while()`` and ``wp.capture_if()`` read a condition that queued kernels still have to write."""
