@@ -1434,6 +1434,8 @@ WP_API void* wp_metal_get_context() { return NULL; }
 WP_API const char* wp_metal_device_name() { return ""; }
 WP_API void* wp_metal_alloc(size_t s) { return NULL; }
 WP_API void wp_metal_free(void* ptr) { }
+WP_API bool wp_metal_synchronize() { return true; }
+WP_API bool wp_metal_memset(void* dest, int value, size_t n) { return true; }
 WP_API void* wp_metal_load_module(const char* source_path, int fast_math) { return NULL; }
 WP_API void wp_metal_unload_module(void* module) { }
 WP_API void* wp_metal_get_kernel(void* module, const char* name) { return NULL; }

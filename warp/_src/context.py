@@ -6442,6 +6442,18 @@ class Device:
 
             if is_metal:
                 self.default_allocator = self.pinned_allocator = MetalAllocator(self)
+
+                def memset(ptr, value, size):
+                    # the GPU fills the memory, in order with the kernels that were launched
+                    if not runtime.core.wp_metal_memset(ptr, value, size):
+                        raise RuntimeError(f"Failed to synchronize device {self}: {runtime.get_error_string()}")
+
+                def memtile(ptr, value_ptr, value_size, count):
+                    _synchronize_host_memory(self)
+                    runtime.core.wp_memtile_host(ptr, value_ptr, value_size, count)
+
+                self.memset = memset
+                self.memtile = memtile
             else:
                 self.default_allocator = CpuDefaultAllocator(self)
                 self.pinned_allocator = CpuPinnedAllocator(self)
@@ -9097,6 +9109,10 @@ class Runtime:
             self.core.wp_metal_alloc.restype = ctypes.c_void_p
             self.core.wp_metal_free.argtypes = [ctypes.c_void_p]
             self.core.wp_metal_free.restype = None
+            self.core.wp_metal_synchronize.argtypes = []
+            self.core.wp_metal_synchronize.restype = ctypes.c_bool
+            self.core.wp_metal_memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+            self.core.wp_metal_memset.restype = ctypes.c_bool
             self.core.wp_metal_load_module.argtypes = [ctypes.c_char_p, ctypes.c_int]
             self.core.wp_metal_load_module.restype = ctypes.c_void_p
             self.core.wp_metal_unload_module.argtypes = [ctypes.c_void_p]
@@ -11725,11 +11741,17 @@ def _build_cpu_args_structs(kernel, hooks, params, adjoint):
     return args, adj_args
 
 
+# Setting the environment variable makes every Metal launch wait for the GPU, which tells a
+# missing synchronization apart from a wrong kernel when results look stale.
+_METAL_SYNCHRONOUS = os.environ.get("WARP_METAL_SYNCHRONOUS", "0") not in ("", "0")
+
+
 def _launch_metal(kernel, hooks, params, bounds, device):
-    """Run a kernel on the Metal device and wait for it to finish.
+    """Queue a kernel on the Metal device without waiting for it to run.
 
     The arguments are packed like those of a CPU launch. Array arguments carry host
     addresses, so the launch is told where they are to replace them with GPU addresses.
+    Host code that touches array memory afterwards goes through ``_synchronize_host_memory()``.
     """
     if bounds.size > 0xFFFFFFFF:
         raise RuntimeError(
@@ -11767,6 +11789,9 @@ def _launch_metal(kernel, hooks, params, bounds, device):
         len(pointer_offsets),
     ):
         raise RuntimeError(f"Error launching kernel '{kernel.key}' on device '{device}': {runtime.get_error_string()}")
+
+    if _METAL_SYNCHRONOUS:
+        _synchronize_host_memory(device)
 
 
 # invoke a CPU kernel by passing the parameters as a ctypes structure
@@ -13229,8 +13254,18 @@ def get_suggested_block_size(kernel, device: DeviceLike = None) -> tuple[int, in
     return (block_size.value, min_grid_size.value)
 
 
+def _synchronize_host_memory(device):
+    """Wait for the kernels that may still use memory that host code is about to read or write.
+
+    Arrays on the Metal device live in memory that the host accesses directly, and launches
+    there do not wait for the GPU. Every host operation on such memory calls this first.
+    """
+    if device.is_metal and not runtime.core.wp_metal_synchronize():
+        raise RuntimeError(f"Failed to synchronize device {device}: {runtime.get_error_string()}")
+
+
 def synchronize():
-    """Manually synchronize the calling CPU thread with any outstanding CUDA work on all devices
+    """Manually synchronize the calling CPU thread with any outstanding CUDA or Metal work on all devices
 
     This method allows the host application code to ensure that any kernel launches
     or memory copies have completed.
@@ -13264,9 +13299,12 @@ def synchronize():
         if error is not None:
             raise RuntimeError(error)
 
+    if runtime.metal_device is not None:
+        _synchronize_host_memory(runtime.metal_device)
+
 
 def synchronize_device(device: DeviceLike = None):
-    """Synchronize the calling CPU thread with any outstanding CUDA work on the specified device
+    """Synchronize the calling CPU thread with any outstanding CUDA or Metal work on the specified device
 
     This function allows the host application code to ensure that all kernel launches
     and memory copies have completed on the device.
@@ -13286,6 +13324,8 @@ def synchronize_device(device: DeviceLike = None):
 
         if not runtime.core.wp_cuda_context_synchronize(device.context):
             raise RuntimeError(f"Failed to synchronize device {device}: {runtime.get_error_string()}")
+    else:
+        _synchronize_host_memory(device)
 
 
 def synchronize_stream(stream_or_device: Stream | DeviceLike = None):
@@ -15879,6 +15919,9 @@ def copy(
 
     if count == 0:
         return
+
+    _synchronize_host_memory(src.device)
+    _synchronize_host_memory(dest.device)
 
     # figure out the stream for the copy
     if stream is None:

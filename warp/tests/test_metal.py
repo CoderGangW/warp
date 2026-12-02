@@ -358,6 +358,18 @@ def tile_matmul_kernel(a: wp.array3d[float], b: wp.array3d[float], out: wp.array
     wp.tile_store(out[i], product)
 
 
+@wp.kernel
+def increment_kernel(x: wp.array[float], step: float):
+    i = wp.tid()
+    x[i] = x[i] + step
+
+
+@wp.kernel
+def accumulate_kernel(x: wp.array[float], total: wp.array[float]):
+    i = wp.tid()
+    total[i] = total[i] + x[i]
+
+
 mat55 = wp.types.matrix((5, 5), float)
 
 
@@ -983,6 +995,45 @@ class TestMetal(unittest.TestCase):
         x = wp.zeros(4, dtype=wp.float64, device="metal")
         with self.assertRaisesRegex(RuntimeError, "float64 .*no double-precision type"):
             wp.launch(float64_kernel, dim=4, inputs=[x], device="metal")
+
+    def test_host_access_waits_for_kernels(self):
+        """Launches return before the GPU has run them, and host operations on the arrays wait for it."""
+
+        def run(device):
+            x = wp.zeros(1000, dtype=float, device=device)
+            y = wp.zeros(1000, dtype=float, device=device)
+            total = wp.zeros(1000, dtype=float, device=device)
+            odd = wp.zeros(7, dtype=wp.int8, device=device)
+            sums = []
+            for step in range(200):
+                wp.launch(increment_kernel, dim=1000, inputs=[x, float(step % 5)], device=device)
+                wp.launch(accumulate_kernel, dim=1000, inputs=[x, total], device=device)
+                if step % 40 == 10:
+                    # filled by the GPU, in order with the launches
+                    x.zero_()
+                elif step % 40 == 20:
+                    # filled and copied by the host, which waits for the launches first
+                    x.fill_(2.0)
+                    wp.copy(y, x)
+                    odd.fill_(3)
+                    odd.zero_()
+                elif step % 40 == 30:
+                    sums.append(wp.utils.array_sum(total))
+            return [x.numpy(), y.numpy(), total.numpy(), odd.numpy(), np.array(sums)]
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        for cpu_output, metal_output in zip(cpu, metal, strict=True):
+            np.testing.assert_array_equal(metal_output, cpu_output)
+
+    def test_free_before_kernels_run(self):
+        """An array can be freed while kernels that use it are queued: its memory stays until they have run."""
+        total = wp.zeros(1000, dtype=float, device="metal")
+        for _ in range(100):
+            x = wp.ones(1000, dtype=float, device="metal")
+            wp.launch(accumulate_kernel, dim=1000, inputs=[x, total], device="metal")
+            del x
+        wp.synchronize_device("metal")
+        np.testing.assert_array_equal(total.numpy(), np.full(1000, 100.0, dtype=np.float32))
 
     def test_unsupported_large_matrix(self):
         """The GPU compiler mishandles thread-local arrays above a size, so larger vectors and matrices are rejected."""

@@ -9,11 +9,12 @@ simulation stacks built on Warp, such as MuJoCo Warp and mjlab, cannot use the G
 machines many developers work on.
 
 The Metal backend adds a `"metal"` device that compiles kernels to Metal Shading Language (MSL)
-and runs them on the Apple GPU. It is built in stages. This document covers the first three:
+and runs them on the Apple GPU. It is built in stages. This document covers the first four:
 the first runs kernels over scalars end to end, the second adds vectors, matrices, quaternions,
-and structs, which is most of what MuJoCo Warp's kernels use, and the third adds tiles and
-native snippets, which lets a whole MuJoCo Warp simulation step run on the device. It also
-records the analysis of Warp's code generator that the later stages build on.
+and structs, which is most of what MuJoCo Warp's kernels use, the third adds tiles and native
+snippets, which lets a whole MuJoCo Warp simulation step run on the device, and the fourth
+stops launches from waiting for the GPU. It also records the analysis of Warp's code generator
+that the later stages build on.
 
 ## Requirements
 
@@ -29,8 +30,7 @@ records the analysis of Warp's code generator that the later stages build on.
 | R8  | Builds without Metal still load | Must | Native stubs on other platforms |
 | R9  | `mjw.step()` of MuJoCo Warp runs on the device and follows the CPU trajectory | Must | Humanoid and Unitree G1 models |
 
-**Non-goals** so far: reverse-mode differentiation, acceleration structures, graph capture,
-asynchronous launches, and performance tuning.
+**Non-goals** so far: reverse-mode differentiation, acceleration structures, and graph capture.
 
 ## Design
 
@@ -86,8 +86,8 @@ arrays already treat every non-CUDA device as host memory, so they work unchange
 utilities in `warp/_src/utils.py`, such as `array_sum()` and `radix_sort_pairs()`, run their
 host implementations on Metal arrays for the same reason.
 
-This is only correct while no GPU work is pending when host code touches the memory. Launches
-are synchronous for that reason, see [Launch](#launch).
+This is only correct while no GPU work is pending when host code touches the memory. Every
+host operation on a Metal array waits for the GPU first for that reason, see [Launch](#launch).
 
 ### Argument passing
 
@@ -108,9 +108,38 @@ invalid memory.
 
 ### Launch
 
-Each launch commits one command buffer and waits for it. This makes host access to Metal arrays
-trivially safe and keeps the backend small. Batching launches, and synchronizing only when
-host code touches the memory, is left to a later stage.
+A launch does not wait for the GPU. It encodes the kernel into a command buffer and returns,
+and the wait moves to the places where host code touches array memory. A simulation step is one
+to two hundred launches with about a dozen such places between them, most of which are fills
+that the GPU can do itself, so waiting after each launch was most of the time of a step for
+small problems.
+
+**Batching.** Launches are encoded into one command buffer, which the GPU only starts on once
+it is committed. The buffer is committed at once if the GPU has nothing left to do, so that it
+never idles while work is queued, and otherwise when it holds 64 commands or when host code
+needs the results. Committing every launch costs more per launch. Committing only full batches
+costs less per launch but delays the GPU, which made large problems slower.
+
+**Where the host waits.** `_synchronize_host_memory()` waits for the last command buffer that
+was committed, which the queue completes after all earlier ones. It is called by every host
+operation on memory of the Metal device: `wp.copy()`, which `numpy()`, `list()`, `assign()`,
+and device transfers go through, fills, the array utilities that run their host
+implementation, and `wp.synchronize()` and `wp.synchronize_device()`. A place that is missed
+would read results that are not there yet, without an error. Setting the environment variable
+`WARP_METAL_SYNCHRONOUS=1` makes every launch wait, which tells such a gap apart from a wrong
+kernel.
+
+**Fills on the GPU.** `zero_()` is the host operation that simulation code calls most. The
+device's `memset` therefore encodes a fill into the command buffer, in order with the launches,
+and nothing waits. Metal fills whole 4-byte words, so other ranges are filled by the host after
+it has waited, as `fill_()` with a nonzero value is.
+
+**Freed arrays.** An array can be freed while kernels that use it are queued. Each command
+buffer holds the buffers that its commands use until it has run, so the memory outlives the
+array for as long as the GPU needs it.
+
+**Errors.** A command buffer that fails reports it when it completes. The first such error is
+kept and raised by the next synchronization, which may be in a later, unrelated host operation.
 
 ### Constraints of Metal Shading Language
 
@@ -429,12 +458,14 @@ Metal device and on the CPU from the same state, comparing the positions and vel
 each step. Simulation with contacts is chaotic, so the two trajectories agree to rounding at
 first and drift apart slowly.
 
+For the fourth stage a test interleaves launches with fills, copies, and reductions and
+compares the arrays with the CPU, and another frees arrays while launches on them are queued.
+The replay and the whole steps were repeated with launches that do not wait.
+
 ## Later stages
 
-- **Launch overhead.** A simulation step is one to two hundred launches, and each one commits
-  a command buffer and waits for it. That fixed cost is most of the step time until the number
-  of worlds reaches the thousands. Batch launches into one command buffer and synchronize on
-  host access.
+- **More host operations on the GPU.** `fill_()` with a value and copies between Metal arrays
+  still wait for the GPU and run on the host.
 - **Larger models.** Above 48 degrees of freedom MuJoCo Warp factors in blocks, which needs
   `wp.tile_view()`, `wp.tile_assign()`, and the in-place triangular solves.
 - **Compiler errors per kernel.** Step 2 of [Partial modules](#partial-modules) compiles the

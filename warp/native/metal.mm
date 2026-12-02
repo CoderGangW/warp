@@ -3,6 +3,11 @@
 
 // Metal (Apple GPU) runtime: shared-memory allocation, runtime compilation of generated
 // Metal Shading Language modules, and kernel launches.
+//
+// Launches do not wait for the GPU: they are encoded into a command buffer that is committed
+// in batches. Arrays live in memory that the host reads and writes directly, so host code that
+// is about to touch array memory calls wp_metal_synchronize() first, which the Python side does
+// for every such operation.
 
 #include "warp.h"
 
@@ -13,6 +18,7 @@
 
 #include <map>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace {
@@ -21,16 +27,36 @@ struct MetalState {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
 
+    // Guards everything below.
+    std::mutex mutex;
+
     // Live allocations keyed by host address. Kernel arguments carry host addresses, so a
     // launch looks up the buffer containing each one to get the address the GPU uses.
-    std::mutex mutex;
     std::map<uintptr_t, id<MTLBuffer>> buffers;
+
+    // Launches and fills are encoded into this command buffer until it is committed, see
+    // commit_if_due(). The GPU starts on a command buffer only once it is committed.
+    id<MTLCommandBuffer> open;
+    id<MTLComputeCommandEncoder> compute;  // the compute pass of the open command buffer, if one is open
+    NSMutableArray<id<MTLBuffer>>* open_buffers;  // what the open command buffer uses, kept alive until it has run
+    int open_commands;
+
+    // The last command buffer committed, or nil when the GPU is known to be idle. The queue
+    // runs command buffers in the order they were committed, so waiting for this one waits
+    // for all of them.
+    id<MTLCommandBuffer> pending;
+
+    // The first error of a command buffer since the last synchronization, which reports it.
+    std::string pending_error;
 };
 
 struct MetalModule {
     id<MTLLibrary> library;
     std::vector<id<MTLComputePipelineState>> kernels;
 };
+
+// The most commands that one command buffer collects while the GPU is busy.
+const int BATCH_MAX_COMMANDS = 64;
 
 // Arguments up to this size are copied into the command buffer, the limit Metal documents for setBytes.
 const size_t INLINE_ARGS_MAX_BYTES = 4096;
@@ -77,6 +103,56 @@ id<MTLBuffer> find_buffer(MetalState* state, uintptr_t host_address, uint64_t* g
     return buffer;
 }
 
+// Makes sure a command buffer is open for encoding. The caller holds the mutex.
+void begin_commands(MetalState* state)
+{
+    if (state->open)
+        return;
+
+    state->open = [state->queue commandBuffer];
+    state->open_buffers = [NSMutableArray array];
+    state->open_commands = 0;
+
+    // The handler keeps the buffers alive until the commands have run, which may be after the
+    // arrays were freed, and records a failure for the next synchronization to report.
+    NSMutableArray<id<MTLBuffer>>* retained = state->open_buffers;
+    [state->open addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        (void)retained;
+        if (completed.error) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->pending_error.empty())
+                state->pending_error = completed.error.localizedDescription.UTF8String;
+        }
+    }];
+}
+
+// Hands the open command buffer to the GPU. The caller holds the mutex.
+void commit_commands(MetalState* state)
+{
+    if (!state->open)
+        return;
+
+    if (state->compute) {
+        [state->compute endEncoding];
+        state->compute = nil;
+    }
+    [state->open commit];
+    state->pending = state->open;
+    state->open = nil;
+    state->open_buffers = nil;
+    state->open_commands = 0;
+}
+
+// Commits the open command buffer if the GPU has nothing left to do, so that it starts right
+// away, or if the batch is full. While the GPU is busy, commands collect in one command buffer,
+// which costs less than committing each. The caller holds the mutex.
+void commit_if_due(MetalState* state)
+{
+    const bool idle = !state->pending || state->pending.status >= MTLCommandBufferStatusCompleted;
+    if (idle || ++state->open_commands >= BATCH_MAX_COMMANDS)
+        commit_commands(state);
+}
+
 }  // namespace
 
 void* wp_metal_get_context() { return metal_state(); }
@@ -109,6 +185,8 @@ void* wp_metal_alloc(size_t s)
     }
 }
 
+// Kernels that were launched may still use the memory. Each launch keeps the buffers it uses
+// alive until it has run, so the memory is released once the GPU is done with it.
 void wp_metal_free(void* ptr)
 {
     MetalState* state = metal_state();
@@ -118,6 +196,80 @@ void wp_metal_free(void* ptr)
     @autoreleasepool {
         std::lock_guard<std::mutex> lock(state->mutex);
         state->buffers.erase((uintptr_t)ptr);
+    }
+}
+
+// Fills array memory with a byte value, in order with the kernels that were launched. The GPU
+// does the fill so that the host does not have to wait for those kernels first. Metal fills
+// ranges of whole 4-byte words, so other ranges are filled by the host after it has waited.
+bool wp_metal_memset(void* dest, int value, size_t n)
+{
+    MetalState* state = metal_state();
+    if (!state || !dest || n == 0)
+        return true;
+
+    @autoreleasepool {
+        id<MTLBuffer> buffer = nil;
+        size_t offset = 0;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            auto it = state->buffers.upper_bound((uintptr_t)dest);
+            if (it != state->buffers.begin()) {
+                --it;
+                offset = (uintptr_t)dest - it->first;
+                if (offset + n <= it->second.length)
+                    buffer = it->second;
+            }
+        }
+
+        if (!buffer || offset % 4 != 0 || n % 4 != 0) {
+            if (!wp_metal_synchronize())
+                return false;
+            memset(dest, value, n);
+            return true;
+        }
+
+        std::lock_guard<std::mutex> lock(state->mutex);
+        begin_commands(state);
+        if (state->compute) {
+            [state->compute endEncoding];
+            state->compute = nil;
+        }
+        id<MTLBlitCommandEncoder> encoder = [state->open blitCommandEncoder];
+        [encoder fillBuffer:buffer range:NSMakeRange(offset, n) value:(uint8_t)value];
+        [encoder endEncoding];
+        [state->open_buffers addObject:buffer];
+        commit_if_due(state);
+        return true;
+    }
+}
+
+bool wp_metal_synchronize()
+{
+    MetalState* state = metal_state();
+    if (!state)
+        return true;
+
+    @autoreleasepool {
+        // The completion handler takes the mutex, so the wait happens without it.
+        id<MTLCommandBuffer> pending;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            commit_commands(state);
+            pending = state->pending;
+        }
+        if (pending)
+            [pending waitUntilCompleted];
+
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->pending == pending)
+            state->pending = nil;
+        if (state->pending_error.empty())
+            return true;
+
+        wp::set_error_string("Metal kernel launch failed: %s", state->pending_error.c_str());
+        state->pending_error.clear();
+        return false;
     }
 }
 
@@ -197,8 +349,6 @@ void* wp_metal_get_kernel(void* module, const char* name)
     }
 }
 
-// ponytail: each launch commits its own command buffer and waits for it, so host code always
-// sees finished results. Batch launches and synchronize on host access when launch overhead matters.
 bool wp_metal_launch_kernel(
     void* kernel,
     size_t dim,
@@ -249,8 +399,12 @@ bool wp_metal_launch_kernel(
         if (gpu_args.empty())
             gpu_args.resize(8);
 
-        id<MTLCommandBuffer> commands = [state->queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+        std::lock_guard<std::mutex> lock(state->mutex);
+        begin_commands(state);
+        if (!state->compute)
+            state->compute = [state->open computeCommandEncoder];
+
+        id<MTLComputeCommandEncoder> encoder = state->compute;
         [encoder setComputePipelineState:pipeline];
         [encoder setBytes:bounds length:bounds_size atIndex:0];
         if (gpu_args.size() <= INLINE_ARGS_MAX_BYTES) {
@@ -260,22 +414,18 @@ bool wp_metal_launch_kernel(
                                                                     length:gpu_args.size()
                                                                    options:MTLResourceStorageModeShared];
             [encoder setBuffer:args_buffer offset:0 atIndex:1];
+            [state->open_buffers addObject:args_buffer];
         }
 
         // Buffers reached through addresses in the arguments are not bound, so declare them.
-        for (id<MTLBuffer> buffer : used)
+        for (id<MTLBuffer> buffer : used) {
             [encoder useResource:buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [state->open_buffers addObject:buffer];
+        }
 
         [encoder dispatchThreads:MTLSizeMake(dim, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(pipeline.maxTotalThreadsPerThreadgroup, 1, 1)];
-        [encoder endEncoding];
-        [commands commit];
-        [commands waitUntilCompleted];
-
-        if (commands.error) {
-            wp::set_error_string("Metal kernel launch failed: %s", commands.error.localizedDescription.UTF8String);
-            return false;
-        }
+        commit_if_due(state);
         return true;
     }
 }

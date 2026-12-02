@@ -5004,6 +5004,7 @@ class array(Array[DType, NDim]):
                     self.device.context, carr_ptr, ARRAY_TYPE_REGULAR, cvalue_ptr, cvalue_size
                 )
             else:
+                warp._src.context._synchronize_host_memory(self.device)
                 warp._src.context.runtime.core.wp_array_fill_host(carr_ptr, ARRAY_TYPE_REGULAR, cvalue_ptr, cvalue_size)
 
         self.mark_init()
@@ -5765,6 +5766,7 @@ class noncontiguous_array_base(Array[DType, NDim]):
                 self.device.context, ctype_ptr, self.type_id, cvalue_ptr, cvalue_size
             )
         else:
+            warp._src.context._synchronize_host_memory(self.device)
             warp._src.context.runtime.core.wp_array_fill_host(ctype_ptr, self.type_id, cvalue_ptr, cvalue_size)
 
 
