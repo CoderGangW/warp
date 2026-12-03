@@ -250,6 +250,10 @@ recorded share the idle buffers of the allocator. The temporary arrays of a phys
 4,096 MicroDuck environments are 2.6 GB. mjlab records one graph of a step and one of the
 forward computation, which hold 5.2 GB between them, twice what the two calls left idle when
 they were issued directly. For the Unitree G1 task the graphs hold 181 MB against 94 MB.
+All but 0.1 GB of the 2.6 GB is scratch memory of MuJoCo Warp's convex collisions, which a
+simulation reserves for as many pairs of geoms as it has room for contacts unless it is told
+a number: with room for 8 pairs in an environment instead of 35, the two graphs hold 1.3 GB,
+see [Testing Strategy](#testing-strategy).
 
 **What a capture rejects.** A graph holds only what the GPU does, and what it records has not
 run when the capture ends. Host code would therefore read memory that the recorded kernels
@@ -541,15 +545,22 @@ https://github.com/CoderGangW/metalwarp with the other patches and the scripts o
 - **Overflow warnings.** MuJoCo Warp reports a step with more constraints or contacts than
   its arrays hold through `wp.printf()`, which prints nothing on the device, so a simulation
   that drops constraints would look like any other. After each step the patch compares the
-  counts with the limits on the host and warns.
+  counts with the limits on the host and warns. The kernels of the convex collisions, one
+  for each pair of geom types, count the pairs of geoms that they take scratch memory for in
+  an array that is gone with the step, and leave out a pair that finds none left. Each takes
+  memory for a pair of the broadphase once at most, so the patch warns when the scratch
+  memory has not room for all the pairs that the broadphase found: it can warn about a step
+  that lost no contact, and cannot miss one that did.
 
-The MicroDuck task pins mjlab 1.3.0 and MuJoCo Warp 3.8.1, and four more changes there are
-not about the device: mjlab 1.3.0 gets the option of mjlab's main branch that leaves the sites
-for visualization out of the model, its trainer can keep the policy on another PyTorch device
-than the tensors of the environment and then averages what the environment logs on the device
-of the environment, the trainer can have several processes step the environments, a share
-each, and MuJoCo Warp 3.8.1 computes the constants that derive from a model in a few launches
-instead of a few hundred, see [Testing Strategy](#testing-strategy).
+The MicroDuck task pins mjlab 1.3.0 and MuJoCo Warp 3.8.1, and five more changes there are
+not about the device: mjlab 1.3.0 gets two options of mjlab's main branch, one that leaves
+the sites for visualization out of the model and one that sets for how many pairs of geoms in
+a world the convex collisions reserve their scratch memory, its trainer can keep the policy
+on another PyTorch device than the tensors of the environment and then averages what the
+environment logs on the device of the environment, the trainer can have several processes
+step the environments, a share each, and MuJoCo Warp 3.8.1 computes the constants that derive
+from a model in a few launches instead of a few hundred, see
+[Testing Strategy](#testing-strategy).
 
 ### GPU compiler defects
 
@@ -559,7 +570,9 @@ created. The front end does little optimization: it neither unrolls loops nor in
 functions. On the Apple M3 Max under macOS 27.3 the GPU compiler mishandles thread-local arrays
 in the ways listed below. The wrong results are silent. That the front end is not at fault was
 checked by running its output for the failing kernels on the CPU, where it computes the right
-values. Each defect was reduced to a Metal program that does not involve Warp.
+values. Each defect was reduced to a Metal program that does not involve Warp, and reported
+to Apple with that program: FB25816588, FB25816598, FB25816609, and FB25816621, in the order
+below.
 
 The defects look like one cause seen from several sides: a thread-local array seems to have two
 representations, one that loops use and one that code with constant indices or a callee uses,
@@ -1247,6 +1260,45 @@ all environments together. The trainer and its three workers take 12.2 GB of mem
 one process takes 8.1 GB: 5.2 GB of either are arrays on the device, and every process adds
 1.5 to 2.4 GB of its own.
 
+All but 0.1 GB of the 2.6 GB that either graph holds for 4,096 environments is scratch
+memory of MuJoCo Warp's convex collisions. Its collision step makes arrays for the polytopes
+and the contact polygons of the pairs of geoms that the kernels for convex shapes take, 18 kB
+for a pair, and a simulation has room for as many of those pairs as for contacts, of which
+the task allows 35 in an environment. With the trained policy the kernels took 0.70 pairs in
+an environment at most over 800 physics steps, and 0.53 with random actions. The broadphase
+found 2.72 pairs in an environment at most. Most of them are the feet on the plane of the
+terrain, 0.96 pairs in an environment for each foot, which another kernel handles without
+scratch memory, and 0.42 are meshes of the robot against each other.
+
+mjlab's main branch has an option for the number of pairs, `nccdmax`, which the patch adds
+to mjlab 1.3.0. With room for 8 pairs in an environment the graph of a step holds 0.65 GB
+and that of the forward computation 0.63 GB, and a training run takes 4.1 GB of memory in
+one process and 8.5 GB with three workers, where it took 8.1 GB and 12.2 GB. The time of a
+step does not follow the option: alternating runs of 4,096 environments took 68.4 to 68.6 ms
+for a step with it and 68.5 to 69.3 ms without it, and over 30 iterations that resume the
+last checkpoint with three workers an iteration took 2.03 to 2.09 s by the clock with it and
+2.03 to 2.13 s without it, in three pairs that are 2% apart at most, in either direction.
+With the simulation on the CPU, 100 steps of 128 environments return the same observations
+bit for bit with the option and without it.
+
+A simulation that has no room for a pair leaves its contact out. With room for no pair at
+all, MuJoCo Warp printed its message 5,661 times in 60 steps of 64 environments on the CPU
+and nothing on the device, where the patch to mjlab warned. The patch also warned with room
+for one pair in an environment, of which the kernels took 0.5: the broadphase had found 2.5,
+and the patch cannot tell which of them the kernels took. With room for 8 it was silent.
+
+The kernel for pairs of meshes runs five times in a step of the environment, with a thread
+for every contact that the simulation has room for, 143,360 here, of which about 1,800 find
+a pair of theirs. Alone, a launch took 1.1 to 1.5 ms, and 0.11 ms when no thread had scratch
+memory to work in. In a whole step, a simulation without that memory took 66.3 ms against
+68.5 and 69.3 ms in two of three rounds, and 69.0 against 68.8 ms in the third. The launch
+was no faster with fewer threads, 1.37 ms with room for 20 contacts in an environment, or
+with blocks of 32, 128, or 512 threads.
+
+With the option, the task steps 56,900 to 57,600 environments per second with 4,096
+environments, 74,000 to 74,400 with 8,192, and 85,800 to 86,800 with 16,384: a step takes
+about 33 ms, and 9.6 microseconds more for every environment.
+
 ## Later stages
 
 - **Tile kernels.** The tile functions that have no version for blocks of several threads, of
@@ -1261,7 +1313,12 @@ one process takes 8.1 GB: 5.2 GB of either are arrays on the device, and every p
   ranges that are not whole words would need a kernel that copies bytes to be recorded.
   Graphs could share their temporary arrays, since their launches never overlap, but an array
   that a capture makes and that outlives the capture must not be among the shared ones, which
-  is only known when the capture ends.
+  is only known when the capture ends. The capture would then exchange its temporary buffers
+  for buffers of the same sizes that another graph holds, in the commands that it has
+  recorded. A command keeps the GPU addresses of its buffers among the arguments of its
+  kernel, so the native library would have to remember where they are. The two graphs of the
+  MicroDuck task would share 2.6 of their 5.2 GB, and 0.6 of 1.3 GB with the scratch memory
+  of the convex collisions sized for the task, see [Testing Strategy](#testing-strategy).
 - **A BVH on the device.** Ray casts and rendering run on the CPU until then.
 - **Output from kernels.** `wp.printf()` compiles to nothing and `print()` is rejected. From
   Metal 3.2 a shader can write messages to a log, which `MTLCompileOptions.enableLogging`
