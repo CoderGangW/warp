@@ -543,12 +543,13 @@ https://github.com/CoderGangW/metalwarp with the other patches and the scripts o
   that drops constraints would look like any other. After each step the patch compares the
   counts with the limits on the host and warns.
 
-The MicroDuck task pins mjlab 1.3.0 and MuJoCo Warp 3.8.1, and three more changes there are
+The MicroDuck task pins mjlab 1.3.0 and MuJoCo Warp 3.8.1, and four more changes there are
 not about the device: mjlab 1.3.0 gets the option of mjlab's main branch that leaves the sites
 for visualization out of the model, its trainer can keep the policy on another PyTorch device
 than the tensors of the environment and then averages what the environment logs on the device
-of the environment, and MuJoCo Warp 3.8.1 computes the constants that derive from a model in a
-few launches instead of a few hundred, see [Testing Strategy](#testing-strategy).
+of the environment, the trainer can have several processes step the environments, a share
+each, and MuJoCo Warp 3.8.1 computes the constants that derive from a model in a few launches
+instead of a few hundred, see [Testing Strategy](#testing-strategy).
 
 ### GPU compiler defects
 
@@ -1188,6 +1189,63 @@ Over 30 iterations that resume the last checkpoint of the run, an iteration took
 2.37 s by the clock with the change and 3.45 to 3.68 s without it, in three pairs, which is
 41,400 to 41,900 steps per second against 26,700 to 28,500. Collecting the steps took 1.94 to
 1.97 s of an iteration with the change and 2.11 to 2.20 s without it.
+
+With 8,192 environments the task steps 70,600 to 73,500 environments per second, 25 to 30%
+more than with 4,096, so about 30 ms of the 72 ms that a step of 4,096 environments takes do
+not depend on their number. Under the profiler above, 32 ms of a step are mjlab's computation
+with PyTorch on the CPU, during which the GPU is idle, as the CPU mostly is during the rest.
+Processes that each step a share of the environments pay the fixed part side by side, and one
+computes on the CPU while the GPU runs the kernels of another. In a probe, each of several
+processes stepped its share of 4,096 environments with the trained policy, and all of them
+started every step together. One process stepped 54,700 to 56,800 environments per second,
+two 64,300 to 65,100, three 70,700 to 72,900, four 68,500 to 70,900, and six 60,500. With
+three processes, one PyTorch thread in each was as fast as four.
+
+The patch to mjlab 1.3.0 therefore adds a vectorized environment whose environments are
+stepped by worker processes, which an environment variable turns on. Each worker has a share
+of the environments, with a simulation and a seed of its own, and the trainer sees one
+environment. Actions, observations, rewards, and the ends of episodes pass through tensors in
+shared memory, and commands and logged values through pipes. A worker starts in a new
+interpreter, because the forked copy of a process that has used the GPU cannot use it. An
+environment logs how many of its environments each condition ended in a step, and means over
+those environments, and in a step that ends none it repeats its last log. A worker therefore
+also reports how many environments it reset. The counts of the workers that reset some add
+up, and their means are weighted with those numbers. The repeated logs are left out: with
+them, the sum would count about 30% more ends of episodes than there were.
+
+A script steps such an environment of 50 on three workers and asserts that the workers hold
+different environments, that an action comes back in the observation of the row that it was
+sent to, that the environments that are set one step short of their time limit, and no
+others, end in the next step and are counted in the log, and that the step counter that the
+curricula follow counts steps and can be set, as loading a checkpoint sets it. It passes with
+one to four workers, and with the simulations on the CPU.
+
+Over 30 iterations that resume the last checkpoint of the run above, an iteration took 1.97
+to 2.02 s by the clock with three workers and 2.30 to 2.55 s in one process, in four pairs,
+which is 48,800 to 49,900 steps per second against 38,600 to 42,700, or 1.14 to 1.29 times
+as many. Stepping the environments took 1.42 to 1.46 s of an iteration against 1.73 to
+1.89 s. One pair with two workers took 2.14 s against 2.33 s, and one with four 2.02 s against
+2.31 s.
+
+The runs log the same. Of the 30 values that the environment logs, three are zero, and the
+means of the others over the last 25 iterations of seven runs of each kind are within 1% of
+each other, except the penalty for joint limits, which is 11% smaller with workers. That
+value follows the seed, which decides how each robot is randomized: with four other seeds in
+one process it is 4 to 24% smaller than with the seed of the pairs. The mean reward and the
+mean length of an episode are within 0.1%, and the policies that the runs export carry the
+same metadata. From scratch, an iteration took 2.01 s with three workers and 2.31 s in one
+process, over 150 iterations. With two seeds, the mean reward over iterations 100 to 150 was
+78.9 and 81.1 with workers and 80.8 and 80.5 in one process. Between iterations 50 and 100,
+where it rises fastest, it was 37.2 and 41.1 against 39.9 and 44.0: the two kinds of run are
+7% apart there, and the two seeds 10%.
+
+In such a run the step of a worker took 54.5 to 54.7 ms in the mean, and the trainer waited
+57.5 ms for a step: each step ends with the slowest of the three workers, 56.9 ms in the
+mean, and the pipes and copies add 0.6 ms. Workers that do not wait for each other stepped
+83,600 environments per second in the probe, but the trainer of rsl_rl collects the steps of
+all environments together. The trainer and its three workers take 12.2 GB of memory, where
+one process takes 8.1 GB: 5.2 GB of either are arrays on the device, and every process adds
+1.5 to 2.4 GB of its own.
 
 ## Later stages
 
