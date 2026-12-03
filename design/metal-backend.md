@@ -1299,6 +1299,53 @@ With the option, the task steps 56,900 to 57,600 environments per second with 4,
 environments, 74,000 to 74,400 with 8,192, and 85,800 to 86,800 with 16,384: a step takes
 about 33 ms, and 9.6 microseconds more for every environment.
 
+What a change costs in a step of the workers was measured inside single runs, since two runs
+differ by more than most changes do. In the probe of the workers above, with three workers
+and 4,096 environments, every worker turns the change on for ten steps and off for the next
+ten, 400 steps in all. The cost is the mean time of a step in a block with the change minus
+that of the two blocks around it, over the 19 such blocks of a run, whose standard error was
+0.4 to 1.5 ms. With nothing changed, three runs gave -0.7, 0.5, and 1.1 ms, for steps of 60
+to 72 ms.
+
+The graph of a physics step holds 311 launches, 190 of them the constraint solver's, 18 in
+each of its 10 iterations. To see what a launch costs there, a graph of 1,000 launches of
+four small kernels in turn, a thread for each world, each of which reads what the launch
+before it wrote, followed every physics step: 3,996 launches more in a step of the
+environment. One process took 0.8, 1.7, and 1.6 ms longer for a step in three runs, 0.2 to
+0.4 microseconds for a launch, which is what a run gives with nothing changed. Three workers,
+each with those launches, took 16.9 ms longer, 4.2 microseconds for a launch. How the
+commands are split into command buffers is not what costs there. A build that could change
+the limit of 64 commands in a command buffer while it ran committed 18.6 command buffers in a
+step of a worker with a limit of 4,096, where it had committed 42.2, and 119.5 with a limit
+of 16, and the step took 0.8 and 0.0 ms longer. With the larger limit the added launches went
+into command buffers that the step committed anyway, and cost 19.4 ms. Committing only when
+the host waits, 7.3 command buffers in a step, cost 3.5 ms. Merging kernels of the solver
+would therefore save three workers 0.2 ms of a step for each launch that an iteration loses,
+and one process nothing that can be measured.
+
+The three processes do run on the GPU side by side. Alone, a worker with a third of the
+environments spent 25.0 ms of a step of 43.3 ms in the step and forward calls of the
+simulation, and next to the two others 36 to 44 ms of 55 to 64 ms. When each such call held
+a lock that the workers share, so that they took turns at the GPU, a step took 17.2 and
+18.3 ms longer.
+
+The model of the actuators takes 5.9 to 6.4 ms of a worker's step, in 4.8 calls, one for
+each physics step and one after a reset, and 12.9 to 13.3 ms in one process. Computing it
+twice in each call, with one result, cost 5.2, 6.2, and 7.1 ms with three workers and 9.6 ms
+in one process: what a worker computes on the CPU is in the time of a step nearly in full,
+although the GPU runs kernels of the other workers meanwhile. A kernel on the device would
+take that computation off the CPU. mjlab asks an actuator for its torques and writes them to
+the controls itself, so the kernel would either be waited for in each call, and a graph of
+one small kernel with a wait before each call cost 2.1 and 3.3 ms of a step, or be queued
+ahead of the kernels of the next step, which mjlab has no place for. The model would then
+exist twice, in the package that the task takes it from and in the kernel.
+
+Recomputing the constants after a reset takes 3.2 to 3.8 ms of a worker's step, in 0.79
+calls of 91 launches that Python issues, and 4.3 to 4.4 ms in one process. As a graph, which
+leaves out the one number that the function reads back on the host, the count of the bodies
+with gravity compensation, it took 2.1 to 2.2 ms, and a step 0.9 to 1.7 ms less in three
+runs.
+
 ## Later stages
 
 - **Tile kernels.** The tile functions that have no version for blocks of several threads, of
@@ -1319,6 +1366,12 @@ about 33 ms, and 9.6 microseconds more for every environment.
   kernel, so the native library would have to remember where they are. The two graphs of the
   MicroDuck task would share 2.6 of their 5.2 GB, and 0.6 of 1.3 GB with the scratch memory
   of the convex collisions sized for the task, see [Testing Strategy](#testing-strategy).
+- **Steps of a task.** About a tenth of a step of a MicroDuck worker is the model of the
+  actuators on the CPU and a twentieth the constants that a reset recomputes, see
+  [Testing Strategy](#testing-strategy). Moving the first to the device needs a place in mjlab
+  for kernels that write the controls ahead of a step, and recording the second a
+  `set_const_fixed()` of MuJoCo Warp that reads nothing back. Workers that do not wait for
+  each other need a trainer that collects the steps of each worker on their own.
 - **A BVH on the device.** Ray casts and rendering run on the CPU until then.
 - **Output from kernels.** `wp.printf()` compiles to nothing and `print()` is rejected. From
   Metal 3.2 a shader can write messages to a log, which `MTLCompileOptions.enableLogging`
