@@ -22,8 +22,9 @@ the factorization of a matrix evenly among the threads of a block and keeps tile
 threadgroup memory where the threads can hold them. The eleventh changes nothing in Warp: it
 measures what an environment step of an mjlab task spends outside the kernels of its physics
 steps, and changes the settings of the task and the patches to mjlab and MuJoCo Warp
-accordingly. The document also records the analysis of Warp's code generator that the later
-stages build on.
+accordingly. A training run of that task to its end followed, which showed a quarter of its
+time in the logging of the trainer. The document also records the analysis of Warp's code
+generator that the later stages build on.
 
 ## Requirements
 
@@ -515,7 +516,8 @@ writes the tensor. `wp.to_torch()` itself waits once, when it creates the tensor
 
 mjlab wraps every array of a MuJoCo Warp model and its data in such tensors, and computes
 observations, rewards, and resets on them between simulation steps. It runs on the device with
-a patch to its simulation class, which is kept outside this repository:
+a patch to its simulation class, which is kept outside this repository, at
+https://github.com/CoderGangW/metalwarp with the other patches and the scripts of this document:
 
 - **Two devices.** mjlab uses one device name for PyTorch and for Warp. A setting names the
   Warp device separately, so that the tensors stay on `"cpu"` while the simulation runs on
@@ -541,11 +543,12 @@ a patch to its simulation class, which is kept outside this repository:
   that drops constraints would look like any other. After each step the patch compares the
   counts with the limits on the host and warns.
 
-The MicroDuck task pins mjlab 1.3.0 and MuJoCo Warp 3.8.1, and two more patches there are not
-about the device: mjlab 1.3.0 gets the option of mjlab's main branch that leaves the sites for
-visualization out of the model, and MuJoCo Warp 3.8.1 computes the constants that derive from
-a model in a few launches instead of a few hundred, see
-[Testing Strategy](#testing-strategy).
+The MicroDuck task pins mjlab 1.3.0 and MuJoCo Warp 3.8.1, and three more changes there are
+not about the device: mjlab 1.3.0 gets the option of mjlab's main branch that leaves the sites
+for visualization out of the model, its trainer can keep the policy on another PyTorch device
+than the tensors of the environment and then averages what the environment logs on the device
+of the environment, and MuJoCo Warp 3.8.1 computes the constants that derive from a model in a
+few launches instead of a few hundred, see [Testing Strategy](#testing-strategy).
 
 ### GPU compiler defects
 
@@ -1157,6 +1160,34 @@ before it. The four physics steps take 34 ms of that, against 63 ms, and the for
 that mjlab runs after them 8 ms, against 16 ms, nearly all of it waiting for the GPU. The
 model of the actuators takes 12 ms, against 32 ms, and the rest of mjlab's computation about
 20 ms, against 33 ms.
+
+A training run of the MicroDuck task then went through 3,000 iterations of 24 steps with 4,096
+environments, 295 million environment steps, in 2 h 51 min, and no environment was reset for a
+NaN. The policy and its updates were on PyTorch's `"mps"` device in that run, which the patch
+to mjlab 1.3.0 takes from an environment variable, and the tensors of the environment on the
+CPU. The policy of the last checkpoint was then rolled out without its exploration noise, for
+20 s and with eight fixed commands, by 128 robots for each command with the simulation on the
+device and by 64 with the simulation on the CPU. The mean velocities of the two agree within
+the spread between the robots: 0.241 against 0.237 m/s for a command of 0.4 m/s forward, 0.833
+against 0.837 rad/s for a turn of 1 rad/s, and 0.036 against 0.038 m/s for 0.2 m/s to the
+side. One of the 1,024 robots fell on the device and none of the 512 on the CPU. The policy
+walks at a little more than half of a commanded speed on both, as the checkpoints from
+iteration 1,000 on do, so this is what the task trains in that many iterations and not an
+effect of the device.
+
+By the clock that run made 28,700 steps per second, where the rate that the trainer prints
+had a median of 39,700. The trainer counts the time of collecting the steps and the time of
+the updates, and leaves out its own logging, which took 0.87 s of the 3.35 s of an iteration.
+The training rates of the stages above are the trainer's, on both sides of each comparison.
+rsl_rl averages every value that the environment logs on the device of the policy, one value
+of one step at a time. The task logs 34 values in each of the 24 steps, which are on the CPU,
+and 816 transfers of a single number to `"mps"`, each followed by a concatenation there, take
+that long. The patch has the logger average on the device of the environment. The 272 values
+that it then wrote in eight iterations are within 2.4e-7 of their means taken on `"mps"`.
+Over 30 iterations that resume the last checkpoint of the run, an iteration took 2.34 to
+2.37 s by the clock with the change and 3.45 to 3.68 s without it, in three pairs, which is
+41,400 to 41,900 steps per second against 26,700 to 28,500. Collecting the steps took 1.94 to
+1.97 s of an iteration with the change and 2.11 to 2.20 s without it.
 
 ## Later stages
 
