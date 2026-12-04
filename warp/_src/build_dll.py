@@ -852,6 +852,9 @@ def build_dll_for_arch(
                 version = ""
 
         cpp_flags = f'-Werror -Wuninitialized {version} --std=c++17 -fno-rtti -DWP_BUILD_DLL -D{cuda_enabled} -DWP_ENABLE_METAL={int(metal_enabled)} -D{mathdx_enabled} -D{cuda_compat_enabled} -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -D_GLIBCXX_USE_CXX11_ABI=0 -I"{native_dir}" {includes} '
+        # Name sources relative to the repository in `__FILE__` and debug information, so that a
+        # library, and a wheel that carries it, does not hold the directory it was built in.
+        cpp_flags += f'-ffile-prefix-map="{warp_home.parent}{os.sep}"= '
 
         if mode == "debug":
             cpp_flags += "-Og -g -D_DEBUG -DWP_ENABLE_DEBUG=1"
