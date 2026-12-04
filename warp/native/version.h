@@ -4,6 +4,6 @@
 #ifndef WP_VERSION_H
 #define WP_VERSION_H
 
-#define WP_VERSION_STRING "1.21.0.dev0"
+#define WP_VERSION_STRING "1.21.0.dev0+metal.1"
 
 #endif  // WP_VERSION_H
