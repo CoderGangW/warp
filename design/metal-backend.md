@@ -113,7 +113,11 @@ went there. Three things make the reuse safe:
   the contents, and `wp.zeros()` fills its array after it is allocated.
 - Kernels that were launched on the last array run before the kernels, fills, and copies of
   the next one, because the GPU runs them in the order they were issued.
-- Host code waits for all launched kernels before it touches either array.
+- Host code waits for all launched kernels before it touches either array. That includes
+  the bytes that `wp.array()` copies from host data into the array that it has just made,
+  which Warp writes without the general copy: the new array may have the buffer of an array
+  that queued kernels still read, see [Testing Strategy](#testing-strategy). A capture
+  starts by waiting, since the arrays that are made from data during it are filled without.
 
 The allocator keeps at most `idle_limit` bytes of idle buffers, a quarter of the system's
 memory unless set, and beyond that releases the buffers of the sizes that went unused the
@@ -703,6 +707,37 @@ The first line of the generated source lists the kernels that were left out and 
 the module reads it, and launching one of those kernels raises the recorded reason. The record
 travels with the source rather than with the module metadata because it depends on the runtime
 header the source was built with, and the header's hash is part of the source's cached name.
+
+### Loop limit
+
+Nothing stops a kernel that does not end. The device runs it until it returns, the other
+users of the GPU wait, the window server among them, and macOS restarts the machine once the
+window server has not answered for two minutes, see [Testing Strategy](#testing-strategy).
+A kernel cannot tell the host what it is doing either, since `wp.printf()` compiles to
+nothing.
+
+`wp.config.metal_loop_limit` bounds what a thread runs. With a limit, every loop of generated
+code starts each iteration with a call that counts it. The count belongs to the thread and
+not to the loop: the kernel holds it and passes it to every generated function, as a first
+argument that code generation adds to the definitions and the calls. Nested loops, and loops
+in functions that are called from loops, therefore share one limit instead of multiplying
+theirs. A thread that reaches the limit leaves the loop that it is in and every loop that it
+enters afterwards, and runs to the end of the kernel with what its variables hold.
+
+The thread also reports its kernel. A launch of a kernel with a limit appends two things to
+the arguments, as the last member of the struct that the kernel reads them from: the address
+of a word of device memory and a number that stands for the kernel. The thread stores the
+number with a compare-and-exchange that succeeds while the word is zero, so that the word
+keeps the first kernel that reported. The host reads the word whenever it has waited for the
+device, which it does before it touches array memory, and raises an error that names the
+kernel and says that what the kernel wrote is not valid. Another Metal backend for Warp,
+[warp-metal](https://github.com/innate-inc/warp-metal), reports errors of its kernels
+through a word that the host reads at synchronization too.
+
+The limit is one of the options that a module is built with, so modules with and without it
+are cached apart, and without it the generated source is what it was. The loops of the tile
+functions of `metal_builtin.h` are not counted, since the sizes of the tiles bound them, and
+neither are native snippets, which are compiled as written.
 
 ### Alternatives Considered
 
@@ -1445,17 +1480,83 @@ were dropped in the order in which threads found them, which differs between the
 and the positions were 0.15 apart after 60 steps.
 
 The third check runs the tests of MuJoCo Warp 4.0.1 with Metal as the default device, and
-those that fail there once more on the CPU. It does not decide a release. Of 530 tests in the
-first six of 32 modules, 439 passed, 63 failed on the CPU as well, and 28 failed on Metal
-only: 7 in the tests of the BVH, which the device does not have, 16 in the tests of the
-collision driver, the primitive collisions, and the constraints, and 5 of the convex
-collisions, of which three find one contact between a capsule and a mesh where two are
-expected, one returns a distance of 0 for two meshes that overlap by 0.107, and one misses its
-tolerance by 7e-8. The seventh module, `derivative_test`, never returned.
-After it had run for about six minutes the window server stopped answering inside the GPU
-driver, and macOS restarted the machine two minutes later, as its watchdog does. The limit
-on the time of a module ended nothing, since it ends a process and not what the GPU is
-doing. Which kernel it was is not known, and the remaining modules have not been run.
+those that fail there once more on the CPU. It does not decide a release. Its first run got
+through the first six of 32 modules, 530 tests, and stopped in the seventh. Its count of the
+failures on the CPU was wrong then: the script named the tests that have parameters in a way
+that the run on the CPU could not load, and counted them as failing there.
+
+The seventh module, `derivative_test`, never returned, and macOS restarted the machine. The
+reports that macOS wrote give the order. The process of the test began to wait for the GPU
+277 s after it started. The window server blocked in the GPU driver 69 s later, while it
+submitted commands of its own. The machine restarted two minutes after that, which is how
+long the system waits for the window server. The limit of 1,800 s on the time of a module
+played no part.
+
+A kernel that takes long does not do this by itself. While a kernel of 64 threads ran for
+3.2 s, and while one of a million threads kept the GPU at 100% for 1.5 s, a second process
+launched a small kernel every 50 ms, and none of those launches took more than 20 ms. When
+the process of a kernel of a million threads that would have taken 5.8 s was killed after
+2 s, the utilization of the GPU fell from 100% to under 10% within 0.7 s.
+A process that ends itself once it has waited 30 s for the GPU therefore frees the GPU long
+before the window server blocks. The script that runs the tests does that now, writes every
+test to a file before it starts, so that the file names what ran if the machine restarts,
+and sets the [loop limit](#loop-limit).
+
+With a limit of 10 million iterations, `derivative_test` ran to its end in half a minute,
+and five of its 164 tests reported a kernel that had reached the limit: `_subtree_com_world`
+twice, `_flex_broadphase_bounds` twice, and `_gravity_force`. The first walks the roots of
+the body tree with `rootid += body_subtreenum[rootid]`, which does not end where that array
+holds a zero. None of the five tests did it when it ran alone. The kernels had read arrays
+that the host had overwritten. A test of this module that ends with an error, as most do on
+the device because a kernel is not supported, leaves the kernels that it launched queued and
+frees its arrays. The next test makes its arrays from host data, they get the freed buffers,
+and `wp.array()` copied the data into them at once: the copy into a new array did not wait
+for the GPU as every other access of the host does, see [Memory model](#memory-model). A
+test of this file does the same with one array and one queued kernel, which read the values
+of the next array until the copy waited. With the wait, no kernel of the module reaches the
+limit. Of its 164 tests, 77 pass, 6 fail on the CPU as well, and 81 fail on Metal only: 79
+with the error of a kernel that uses vectors of more than 32 components, which the flex
+collisions, the fluid forces of a box, the gyroscopic term of the discrete integrator, and
+the islands do, and 2 because `wp.capture_while()` cannot be recorded in a graph.
+
+Neither change costs time where no limit is set. Training of the MicroDuck task with 4,096
+environments took 2.32 and 2.37 s for an iteration without the wait and 2.27 and 2.40 s with
+it, and 2.30 and 2.31 s with the fork as it was against 2.30 and 2.31 s with both changes,
+in runs that alternated while other programs used three quarters of the GPU, which is why
+all of them are slower than the runs above. A step of the 4,096 environments took 12.6 and
+13.4 ms without a loop limit and 13.4 and 14.2 ms with one, medians of runs that differ by
+more than that.
+
+Without a limit, `derivative_test` then ran to its end in 20 s with the same failures. All 32
+modules ran after it, a few at a time, with the limit and a process that ends itself after
+waiting 30 s for the GPU, in 20 minutes in all. No process waited that long and no kernel
+reached the limit. Of 2,657 tests, 1,557 passed, 40 of them skipped. There were 1,080
+failures on Metal only and 27 on the CPU as well, where a failure is a test, a subtest, or
+the setup of a class. For the first six modules that makes 440 passed, 89 failures on Metal
+only, and 1 on the CPU as well. 1,068 of the 1,080 are the error of something that the
+device does not have:
+
+- 735 a vector or matrix of more than 32 components, see
+  [GPU compiler defects](#gpu-compiler-defects): 564 in the collisions, elasticity, and
+  contacts of flex bodies, the others in islands and sleeping, free bodies in the implicit
+  integrators and in the gyroscopic term of the discrete one, SDF and heightfield collisions,
+  tactile sensors, and the derivatives of the fluid forces of boxes.
+- 122 `wp.capture_while()` or `wp.capture_if()` inside a graph: the loops of the solver with
+  the option `graph_conditional`, those of flex bodies and derivatives, and the branch of the
+  collision driver for sleeping worlds.
+- 112 a BVH, a mesh, or a texture, 101 of them in rendering.
+- 30 the sparse solver with elliptic cones. Its kernel uses `wp.tile_scatter_masked()`, so it
+  runs in blocks of one thread, and in those a function that takes a tile does not compile.
+  The error gives the message of the compiler rather than that.
+- 26 deterministic mode, 24 `wp.tile_argmin()` in ray casts, 8 the sort of
+  `wp.utils.segmented_sort_pairs()`, which runs on the host on Metal and so cannot be
+  recorded in a graph, 6 the tile operations of models of more than 48 degrees of freedom,
+  and 5 others.
+
+The other 12 are results that differ from those of the CPU, all in the convex collisions. Ten
+tests of a capsule, a box, or a mesh against a mesh, and of a cylinder against a box, find
+one contact where two or four are expected, two meshes that overlap by 0.107 get a distance
+of 0, and one distance is 7e-8 off where 5e-8 is allowed.
 
 ## Later stages
 
@@ -1496,8 +1597,9 @@ doing. Which kernel it was is not known, and the remaining modules have not been
 - **More of the tile library.** The remaining tile operations, and tiles of more dimensions.
 - **Allocation.** Sub-allocate small arrays from a heap, since each buffer takes at least a page.
 - **Reverse mode.** Needs structured replacements for the `goto` in replay and reverse code.
-- **Kernels that do not end.** A kernel that keeps the GPU busy stalls the window server, and
-  macOS restarts the machine after two minutes, see [Testing Strategy](#testing-strategy). A
-  test of the device that is new should run alone, with a limit of seconds, and the kernel
-  of `derivative_test` of MuJoCo Warp that did this has to be found that way.
+- **Kernels that do not end.** The [loop limit](#loop-limit) is off unless it is set, and it
+  does not count the loops of `metal_builtin.h` and of native snippets.
+- **MuJoCo Warp.** The 12 tests whose results differ from the CPU, all in the convex
+  collisions, and an error that names the cause when a kernel in blocks of one thread passes a
+  tile to a function, see [Testing Strategy](#testing-strategy).
 - **Build.** The CMake build does not compile `metal.mm` yet and gets the stubs.

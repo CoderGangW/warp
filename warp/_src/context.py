@@ -3923,6 +3923,7 @@ class ModuleBuilder:
 
         # Each unit is [name in generated code, key, source, reason it cannot be built or None].
         functions = []
+        generated = []
         for func in self.functions:
             func_source = ""
             if func.adj.uses_grad_call:
@@ -3953,6 +3954,7 @@ class ModuleBuilder:
                     inline_hint=func.inline_hint,
                 )
                 reason = static_reason(func_source, func.adj)
+                generated.append(func.native_func)
             passed = [arg.type for arg in func.adj.args] + [var.type for var in func.adj.return_var or ()]
             if func_source and any(
                 warp._src.types.is_tile(t) or _metal_largest_value(t) > _METAL_INLINE_COMPONENTS for t in passed
@@ -3973,6 +3975,14 @@ class ModuleBuilder:
         prefix = codegen.metal_module_header() + codegen.codegen_cast_macros + structs
         if block_dim > 1:
             prefix = f"#define WP_TILE_BLOCK_DIM {block_dim}\n" + prefix
+        if loop_limit := self.options.get("metal_loop_limit", 0):
+            prefix = f"#define WP_LOOP_LIMIT {loop_limit}u\n" + prefix
+            if generated:
+                # A generated function takes the state of the loop limit first, see metal_builtin.h. Every call
+                # passes it on, which the definitions, where a line ends after the parenthesis, do not need.
+                call = re.compile(rf"\b({'|'.join(map(re.escape, generated))})\((?!\n)(\)?)")
+                for unit in functions + kernels:
+                    unit[2] = call.sub(lambda match: f"{match[1]}(_wp_check{')' if match[2] else ', '}", unit[2])
 
         while True:
             # A unit that calls a function left out is left out too. Callees come before callers.
@@ -4453,6 +4463,7 @@ class ModuleExec:
                     f"Failed to load kernel '{kernel.key}' on device '{self.device}': {runtime.get_error_string()}"
                 )
             hooks = KernelHooks(forward, None)
+            hooks.metal_loop_limit = self.meta.get("metal_loop_limit", 0)
 
         else:
             func = ctypes.CFUNCTYPE(None)
@@ -4682,6 +4693,7 @@ class Module:
         options["llvm_cuda"] = config.llvm_cuda
         options["use_precompiled_headers"] = config.use_precompiled_headers
         options["verify_autograd_array_access"] = config.verify_autograd_array_access
+        options["metal_loop_limit"] = config.metal_loop_limit
         extra_build_options = options.pop("extra_build_options")
         if extra_build_options is None:
             extra_build_options = ModuleBuildOptions()
@@ -5642,6 +5654,7 @@ class Module:
                 with open(binary_path, encoding="utf-8") as source_file:
                     record = source_file.readline()
                 meta["metal_unsupported"] = json.loads(record.removeprefix(_METAL_UNSUPPORTED_PREFIX))
+                meta["metal_loop_limit"] = options["metal_loop_limit"]
 
                 metal_module = runtime.core.wp_metal_load_module(binary_path.encode("utf-8"), int(options["fast_math"]))
                 if not metal_module:
@@ -11885,6 +11898,18 @@ def _build_cpu_args_structs(kernel, hooks, params, adjoint):
 _METAL_SYNCHRONOUS = os.environ.get("WARP_METAL_SYNCHRONOUS", "0") not in ("", "0")
 
 
+class _MetalCheck(ctypes.Structure):
+    """What a launch appends to the arguments of a kernel that has a loop limit: ``check_t`` of ``metal_builtin.h``."""
+
+    _fields_ = (("word", ctypes.c_uint64), ("code", ctypes.c_uint32), ("loops", ctypes.c_uint32))
+
+
+# The address of the word in which a kernel reports that a thread reached wp.config.metal_loop_limit, once a
+# kernel with a limit has been launched, and the numbers that such kernels report, by their keys and limits.
+_metal_check_word = None
+_metal_checked_kernels: dict[tuple[str, int], int] = {}
+
+
 def _load_metal_kernel(kernel, device, block_dim):
     """Load the module of a kernel for a Metal launch, and return it with the block dimension of the launch.
 
@@ -11938,13 +11963,29 @@ def _launch_metal(kernel, hooks, params, bounds, device, block_dim):
         pointer_offsets = (ctypes.c_int * len(offsets))(*offsets)
         args_type._wp_pointer_offsets = pointer_offsets
 
+    args_bytes = args
+    if hooks.metal_loop_limit:
+        global _metal_check_word
+        if _metal_check_word is None:
+            _metal_check_word = runtime.core.wp_metal_alloc(8)
+            ctypes.c_uint32.from_address(_metal_check_word).value = 0
+        code = _metal_checked_kernels.setdefault((kernel.key, hooks.metal_loop_limit), len(_metal_checked_kernels) + 1)
+
+        # The check is the last member of the struct of the arguments in the kernel's source.
+        offset = (ctypes.sizeof(args) + 7) // 8 * 8
+        args_bytes = (ctypes.c_ubyte * (offset + ctypes.sizeof(_MetalCheck)))()
+        ctypes.memmove(args_bytes, ctypes.byref(args), ctypes.sizeof(args))
+        check = _MetalCheck.from_buffer(args_bytes, offset)
+        check.word, check.code = _metal_check_word, code
+        pointer_offsets = (ctypes.c_int * (len(pointer_offsets) + 1))(*pointer_offsets, offset)
+
     if not runtime.core.wp_metal_launch_kernel(
         hooks.forward,
         bounds.size,
         ctypes.byref(bounds),
         ctypes.sizeof(bounds),
-        ctypes.byref(args),
-        ctypes.sizeof(args),
+        ctypes.byref(args_bytes),
+        ctypes.sizeof(args_bytes),
         pointer_offsets,
         len(pointer_offsets),
         block_dim,
@@ -13445,7 +13486,8 @@ def _synchronize_host_memory(device):
     Raises:
         RuntimeError: If graph capture is active on the device. A capture records kernels
             without running them, so the host would find memory that they have yet to write,
-            and what the host does to it would not be part of the graph.
+            and what the host does to it would not be part of the graph. Also if a thread of
+            a kernel reached :attr:`warp.config.metal_loop_limit`.
     """
     if not device.is_metal:
         return
@@ -13456,6 +13498,14 @@ def _synchronize_host_memory(device):
         )
     if not runtime.core.wp_metal_synchronize():
         raise RuntimeError(f"Failed to synchronize device {device}: {runtime.get_error_string()}")
+
+    if _metal_check_word and (code := ctypes.c_uint32.from_address(_metal_check_word).value):
+        ctypes.c_uint32.from_address(_metal_check_word).value = 0
+        key, limit = list(_metal_checked_kernels)[code - 1]
+        raise RuntimeError(
+            f"Kernel '{key}' ran more loop iterations in one thread than wp.config.metal_loop_limit={limit} "
+            f"allows on device '{device}'. The thread left its loops, so what the kernel wrote is not valid"
+        )
 
 
 def synchronize():
@@ -14404,6 +14454,10 @@ def capture_begin(
 
         if force_module_load:
             force_load(device)
+
+        # Host code fills the arrays that it makes from data during the capture without waiting,
+        # and their buffers may be those of arrays that kernels launched before the capture read.
+        _synchronize_host_memory(device)
 
         graph = Graph(device)
         graph.graph = ctypes.c_void_p(runtime.core.wp_metal_capture_begin())

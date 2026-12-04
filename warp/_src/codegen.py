@@ -8052,7 +8052,7 @@ kernel void {name}_metal_kernel_forward(
 {{
     const wp::launch_bounds_t<{launch_ndim}> dim = *_wp_dim;
     const size_t _idx = _wp_thread;
-
+{metal_check}
 {forward_body}}}
 
 """
@@ -8354,21 +8354,23 @@ def metal_kernel_cooperates(adj, max_threadgroup_bytes: int) -> builtins.bool:
     return True
 
 
-def metal_structured_loops(lines: list[str]) -> list[str]:
+def metal_structured_loops(lines: list[str], limited: builtins.bool = False) -> list[str]:
     """Rewrite the goto-based loops of a forward body as structured loops.
 
     Metal Shading Language has no ``goto``. A loop is emitted as ``start_L:; ... goto start_L;
     end_L:;``, in which ``goto end_L`` leaves the loop and any ``goto start_L`` before the last
     one starts the next iteration. The loops carry ``WP_NO_UNROLL``, which ``metal_builtin.h``
-    explains.
+    explains. With ``limited``, every iteration starts with the check of the loop limit, which
+    ``metal_builtin.h`` explains too.
     """
+    loop = "WP_NO_UNROLL for (;;) {" + (" if (wp::loop_limit(_wp_check)) break;" if limited else "")
     back_edges = {}
     for index, line in enumerate(lines):
         if match := re.fullmatch(r"\s*goto start_(\w+);\s*", line):
             back_edges[match[1]] = index  # the last jump to a label closes its loop
 
     rewrites = (
-        (r"^(\s*)start_\w+:;", r"\1WP_NO_UNROLL for (;;) {"),
+        (r"^(\s*)start_\w+:;", rf"\1{loop}"),
         (r"^(\s*)end_\w+:;", r"\1}"),
         (r"\bgoto start_\w+;", "continue;"),
         (r"\bgoto end_\w+;", "break;"),
@@ -8928,7 +8930,9 @@ def codegen_struct(struct, device="cpu", indent_size=4, include_tile_helpers=Fal
     )
 
 
-def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=False, metal_cooperative=False):
+def codegen_func_forward(
+    adj, func_type="kernel", device="cpu", grid_stride=False, metal_cooperative=False, metal_loop_limit=False
+):
     if device in ("cpu", "metal"):
         indent = 4
     elif device == "cuda":
@@ -8997,7 +9001,8 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
 
     body_forward = adj.blocks[0].body_forward
     if device == "metal":
-        body_forward = [metal_element_accessors(line) for line in metal_structured_loops(body_forward)]
+        body_forward = metal_structured_loops(body_forward, limited=metal_loop_limit)
+        body_forward = [metal_element_accessors(line) for line in body_forward]
         if metal_cooperative:
             tiles = {var.emit() for var in adj.variables if is_tile(var.type)}
             body_forward = [metal_cooperative_tile_call(line, tiles, reduced) for line in body_forward]
@@ -9183,6 +9188,11 @@ def codegen_func(
         forward_args.append(s)
         if not adj.custom_reverse_mode or i < adj.custom_reverse_num_input_args:
             reverse_args.append(s)
+    metal_loop_limit = device == "metal" and options.get("metal_loop_limit", 0) > 0
+    if metal_loop_limit:
+        # The loops count their iterations in the state that the kernel holds, see metal_builtin.h.
+        # The module's code generation makes the callers pass it.
+        forward_args.insert(0, "thread wp::check_t& _wp_check")
     det_args = adj.deterministic.function_args()
     forward_args.extend(det_args)
     reverse_args.extend(det_args)
@@ -9241,7 +9251,7 @@ def codegen_func(
         raise ValueError(f"Device {device} is not supported")
 
     # codegen body
-    forward_body = codegen_func_forward(adj, func_type="function", device=device)
+    forward_body = codegen_func_forward(adj, func_type="function", device=device, metal_loop_limit=metal_loop_limit)
 
     s = ""
     if not adj.skip_forward_codegen and not reverse_only:
@@ -9424,6 +9434,9 @@ def codegen_kernel(kernel, device, options):
         # C++ keywords or macros, such as `new` or `NAN`, stay valid.
         for i in adj.args:
             args_struct += f"    {i.ctype()} {i.emit()};\n"
+        if device == "metal" and options.get("metal_loop_limit", 0) > 0:
+            # The launch appends where the kernel reports a thread that reaches the limit, see metal_builtin.h.
+            args_struct += "    wp::check_t _wp_check;\n"
         args_struct += "};\n"
 
     # Build line directive for function definition (subtract 1 to account for 1-indexing of AST line numbers)
@@ -9607,6 +9620,9 @@ def codegen_kernel(kernel, device, options):
     if not is_external_constant_params_entry and device != "cpu":
         forward_args.extend(adj.deterministic.kernel_args())
 
+    metal_loop_limit = device == "metal" and options.get("metal_loop_limit", 0) > 0
+    template_fmt_args["metal_check"] = "    wp::check_t _wp_check = _wp_args->_wp_check;\n" if metal_loop_limit else ""
+
     forward_func_type = "function" if is_external_constant_params_entry else "kernel"
     forward_body = ""
     forward_body += adj.deterministic.kernel_locals(device)
@@ -9616,6 +9632,7 @@ def codegen_kernel(kernel, device, options):
         device=device,
         grid_stride=kernel.grid_stride and not is_external_constant_params_entry,
         metal_cooperative=device == "metal" and options["block_dim"] > 1,
+        metal_loop_limit=metal_loop_limit,
     )
     template_fmt_args.update(
         {

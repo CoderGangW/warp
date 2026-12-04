@@ -4269,6 +4269,10 @@ class array(Array[DType, NDim]):
                             device.context, self.ptr, arr.ctypes.data, self.capacity, device.stream.cuda_stream
                         )
                     else:
+                        if device.is_metal and not device.captures:
+                            # The array may have the buffer of an array that was freed while kernels
+                            # that read it are still queued. A capture starts with none queued.
+                            warp._src.context._synchronize_host_memory(device)
                         result = runtime.core.wp_memcpy_h2h(self.ptr, arr.ctypes.data, self.capacity)
                     if not result:
                         raise RuntimeError(f"Warp copy error: {runtime.get_error_string()}")

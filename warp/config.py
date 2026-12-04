@@ -185,6 +185,17 @@ Default is ``warp.LOG_INFO`` (20).
 verify_autograd_array_access: bool = False
 """Enable warnings for array overwrites that may affect gradient computation."""
 
+metal_loop_limit: int = 0
+"""Number of loop iterations that one thread of a kernel may run on the Metal device.
+
+Nothing stops a kernel on the Metal device that does not end: it keeps the GPU from all other
+work, that of the window server included, and macOS restarts the machine after two minutes.
+With a limit, a thread that reaches it leaves its loops, and the next synchronization raises an
+error that names the kernel. Use it to run kernels that have not run on the device before.
+
+The check takes time in every iteration. ``0``, the default, generates no check.
+"""
+
 enable_vector_component_overwrites: bool = False
 """Allow multiple writes to vector/matrix/quaternion components.
 

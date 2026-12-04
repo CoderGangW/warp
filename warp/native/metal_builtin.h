@@ -1238,6 +1238,44 @@ inline bool iter_cmp(const thread range_t& r)
 }
 
 // ---------------------------------------------------------------------------------------------
+// loop limit
+//
+// Nothing stops a kernel that does not end: it keeps the GPU from all other work, that of the
+// window server included, until macOS restarts the machine. With wp.config.metal_loop_limit,
+// code generation defines WP_LOOP_LIMIT and starts every loop of generated code with
+// loop_limit(), which counts the iterations of a thread through all of its loops and generated
+// functions. A thread that reaches the limit leaves every loop that it is in or enters, and
+// reports its kernel in a word that the host reads once the kernels have run. The launch appends
+// where that word is, and the number that stands for the kernel, to the kernel's arguments, as
+// the last member of their struct.
+#ifdef WP_LOOP_LIMIT
+struct check_t {
+    device metal::atomic_uint* word;
+    uint code;
+    uint loops;
+};
+
+inline bool loop_limit(thread check_t& check)
+{
+    if (check.loops > WP_LOOP_LIMIT)
+        return true;
+    if (++check.loops <= WP_LOOP_LIMIT)
+        return false;
+
+    // The first kernel to report stays in the word. A weak exchange may fail without another
+    // thread having stored, hence the second try.
+    uint expected = 0;
+    if (!metal::atomic_compare_exchange_weak_explicit(
+            check.word, &expected, check.code, metal::memory_order_relaxed, metal::memory_order_relaxed
+        )
+        && expected == 0)
+        metal::atomic_compare_exchange_weak_explicit(
+            check.word, &expected, check.code, metal::memory_order_relaxed, metal::memory_order_relaxed
+        );
+    return true;
+}
+#endif
+
 // launch coordinates, laid out like launch_bounds_t in types.py
 
 template <int N> struct launch_bounds_t {

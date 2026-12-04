@@ -1321,6 +1321,24 @@ class TestMetal(unittest.TestCase):
         for cpu_output, metal_output in zip(cpu, metal, strict=True):
             np.testing.assert_array_equal(metal_output, cpu_output)
 
+    def test_array_from_data_waits_for_kernels(self):
+        """An array made from host data may get the buffer of a freed array that queued kernels still read."""
+        count = 1493  # a size that no other test leaves among the freed buffers
+        expected = np.arange(count, dtype=np.float32)
+        busy = wp.zeros(1 << 20, dtype=float, device="metal")
+        out = wp.zeros(count, dtype=float, device="metal")
+        for _ in range(5):
+            a = wp.array(expected, dtype=float, device="metal")
+            ptr = a.ptr
+            out.zero_()
+            for _ in range(20):
+                wp.launch(increment_kernel, dim=busy.size, inputs=[busy, 1.0], device="metal")
+            wp.launch(accumulate_kernel, dim=count, inputs=[a, out], device="metal")
+            del a
+            b = wp.array(np.full(count, -1.0, dtype=np.float32), dtype=float, device="metal")
+            self.assertEqual(b.ptr, ptr)
+            assert_np_equal(out.numpy(), expected)
+
     def test_fills_and_copies(self):
         """Fills, and copies of whole words, run on the GPU in order with the launches, and the host copies the rest."""
 
@@ -1569,6 +1587,66 @@ class TestMetal(unittest.TestCase):
         total = wp.zeros(1, dtype=wp.int64, device="metal")
         with self.assertRaisesRegex(RuntimeError, "does not compile for Metal.*supports only int32, uint32, and"):
             wp.launch(int64_atomic_kernel, dim=4, inputs=[x], outputs=[total], device="metal")
+
+    def test_loop_limit(self):
+        """With a limit, a thread that runs too many loop iterations ends, and the kernel is reported."""
+
+        @wp.func
+        def one():
+            return 1
+
+        @wp.func
+        def count(n: int):
+            total = int(0)
+            i = int(0)
+            while i < n:
+                total += one()
+                i += 1
+            return total, i
+
+        @wp.kernel(module="unique")
+        def count_kernel(repeats: int, n: wp.array[int], totals: wp.array[int]):
+            total = int(0)
+            for _ in range(repeats):
+                counted, _last = count(n[wp.tid()])
+                total += counted
+            totals[wp.tid()] = total
+
+        @wp.kernel(module="unique")
+        def count_to_three_kernel():
+            total = int(0)
+            for _ in range(3):
+                total += 1
+
+        @wp.kernel(module="unique")
+        def map_kernel(x: wp.array[float], out: wp.array[float]):
+            out[0] = wp.tile_reduce(wp.add, wp.tile_map(square_plus, wp.tile_load(x, shape=8), 1.0))[0]
+
+        def run(n, repeats=1):
+            totals = wp.zeros(4, dtype=int, device="metal")
+            inputs = [repeats, wp.array([1, 2, 3, n], dtype=int, device="metal")]
+            wp.launch(count_kernel, dim=4, inputs=inputs, outputs=[totals], device="metal")
+            return totals.numpy()
+
+        limit = wp.config.metal_loop_limit
+        try:
+            wp.config.metal_loop_limit = 1000
+            assert_np_equal(run(900), np.array([1, 2, 3, 900]))
+            # The threads count through all loops and functions: no loop here runs 1,000 times.
+            with self.assertRaisesRegex(RuntimeError, "count_kernel.*metal_loop_limit=1000"):
+                run(300, repeats=5)
+            with self.assertRaisesRegex(RuntimeError, "count_kernel.*metal_loop_limit=1000"):
+                run(1 << 30)
+            # The report is gone once it was raised, and the kernel runs as before.
+            assert_np_equal(run(900), np.array([1, 2, 3, 900]))
+
+            wp.launch(count_to_three_kernel, dim=4, device="metal")
+            x = wp.array(np.arange(8), dtype=float, device="metal")
+            out = wp.zeros(1, dtype=float, device="metal")
+            wp.launch(map_kernel, dim=1, inputs=[x], outputs=[out], device="metal")
+            assert_np_equal(out.numpy(), np.array([148.0]))
+        finally:
+            wp.config.metal_loop_limit = limit
 
     def test_unsupported_backward(self):
         x = wp.zeros(4, dtype=float, device="metal", requires_grad=True)
