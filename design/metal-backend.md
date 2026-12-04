@@ -1256,7 +1256,8 @@ In such a run the step of a worker took 54.5 to 54.7 ms in the mean, and the tra
 57.5 ms for a step: each step ends with the slowest of the three workers, 56.9 ms in the
 mean, and the pipes and copies add 0.6 ms. Workers that do not wait for each other stepped
 83,600 environments per second in the probe, but the trainer of rsl_rl collects the steps of
-all environments together. The trainer and its three workers take 12.2 GB of memory, where
+all environments together; the workers that choose their actions, below, are what came of
+that. The trainer and its three workers take 12.2 GB of memory, where
 one process takes 8.1 GB: 5.2 GB of either are arrays on the device, and every process adds
 1.5 to 2.4 GB of its own.
 
@@ -1346,6 +1347,69 @@ leaves out the one number that the function reads back on the host, the count of
 with gravity compensation, it took 2.1 to 2.2 ms, and a step 0.9 to 1.7 ms less in three
 runs.
 
+In a step that the workers start together, each waits for the slowest of them, and all wait
+while the trainer chooses the next actions and stores the step. A second probe measured that
+in bursts of 24 steps, as an iteration collects them, with 380 ms of computation on the
+device of the policy between bursts, as an update takes. Each of three workers sampled the
+trained policy on the CPU for its share of 4,096 environments, and the bursts of a run
+alternated between workers that started every step together and workers that each took the
+24 steps on their own. A step took 68.0 ms in the first kind of burst and 61.0 ms in the
+second, 7.1 ms less than the mean of the two bursts around it, with a standard error of
+0.3 ms. A worker spent 60.2 and 55.9 ms of it in the step of its environments and 4.7 and
+4.3 ms in the policy. The difference was 7.7 ms with no pause between bursts, 7.0 ms with a
+pause in which the main process slept, and 8.0 ms when the workers took the mean action.
+Starting the workers 16 ms apart did not help, 0.8 ms more with a standard error of 0.8 ms,
+nor did a fourth worker, 61.8 ms for a step. With four PyTorch threads for the policy of a
+worker the policy took 2.4 ms and the step of the environments as much longer. The network
+of the policy takes 3.7 ms for 1,365 environments on one thread, 1.7 ms of it in its ELU
+activations.
+
+With `MJLAB_WORKERS_ACT=1` the patch to mjlab 1.3.0 therefore leaves the actions to the
+workers. The trainer makes a copy of the actor on the CPU in shared memory, which every
+worker reads. A worker takes the steps of an iteration alone: it samples the actions from
+the observations of its last step and writes them, their log-probabilities, the parameters
+of their distribution, and what the step returns into tensors in shared memory that hold an
+iteration, a row for each step. The loop of rsl_rl is not changed. The patch replaces the
+function with which the algorithm chooses actions. At the first step of an iteration that
+function copies the weights of the actor and the statistics of its observations into the
+shared copy and tells the workers to begin. At every step it hands out what the workers
+wrote for that step and computes the values of the critic on the device of the policy, and
+the step of the environment then waits for that step of every worker and returns it. A
+worker answers for a step once it has written the actions of the next, so the trainer reads
+no row that is being written, and the trainer writes the shared actor only after every
+worker has answered for its last step.
+
+Two things differ from a trainer that chooses the actions. The actor normalizes the
+observations of an iteration with the statistics from its start, where the trainer updates
+them after every step; the statistics take in the same observations as before. And each
+worker draws its random numbers from a generator of its own. The first iteration of a new
+actor, whose statistics are empty, is collected as before. The option raises an error
+without worker processes, for an algorithm other than PPO, with random network distillation,
+and for a recurrent policy, whose hidden state the workers would have to keep. The workers
+answer no other command while they take the steps of an iteration, and the environment
+raises an error for one. The script that checks the workers also collects iterations as the
+trainer does: the stored steps are those of the workers row by row, their log-probabilities
+and means are those that the trainer's actor of the start of the iteration gives for the
+stored observations, exactly with the policy on the CPU and to 4e-6 with it on `mps`, also
+after the weights have changed, and time-outs, the log, and the step counter are as before.
+
+Two runs differ by more than the option gains when the machine does anything else: of four
+pairs of runs, the first of each took 3.1 to 5.3 s for an iteration while another program
+used the GPU. An iteration was therefore timed inside single runs as well, in which the
+workers chose the actions of every other iteration. In two such runs of 84 iterations that
+resume the last checkpoint, an iteration of the workers took 1.72 and 1.74 s by the clock and
+one of the trainer 1.97 s. An iteration of the workers took 0.249 and 0.223 s less than the
+mean of the two around it, with a standard error of 0.007 s: 56,600 to 57,100 steps per
+second against 49,900 to 50,000, 1.13 to 1.14 times as many. Collecting the steps took 1.32
+to 1.35 s against 1.57 to 1.58 s, 10 ms less for a step where the probe gained 7 ms: the
+trainer stores and logs a step while the workers take the next. From scratch, in runs of 150
+iterations one after the other, an iteration took 1.73 and 1.70 s with the workers choosing
+and 2.06 and 1.98 s with the trainer, 56,700 and 57,800 steps per second against 47,600 and
+49,700. With those two seeds, the mean reward over iterations 100 to 150 was 80.5 and 80.0
+with the workers choosing and 78.1 and 80.1 with the trainer, and between iterations 50 and
+100 it was 40.5 and 39.9 against 35.8 and 40.8. The mean length of an episode over
+iterations 100 to 150 was 831 and 822 steps against 816 and 824.
+
 ## Later stages
 
 - **Tile kernels.** The tile functions that have no version for blocks of several threads, of
@@ -1370,8 +1434,8 @@ runs.
   actuators on the CPU and a twentieth the constants that a reset recomputes, see
   [Testing Strategy](#testing-strategy). Moving the first to the device needs a place in mjlab
   for kernels that write the controls ahead of a step, and recording the second a
-  `set_const_fixed()` of MuJoCo Warp that reads nothing back. Workers that do not wait for
-  each other need a trainer that collects the steps of each worker on their own.
+  `set_const_fixed()` of MuJoCo Warp that reads nothing back. Workers that choose their
+  actions would have to keep the hidden state of a recurrent policy.
 - **A BVH on the device.** Ray casts and rendering run on the CPU until then.
 - **Output from kernels.** `wp.printf()` compiles to nothing and `print()` is rejected. From
   Metal 3.2 a shader can write messages to a log, which `MTLCompileOptions.enableLogging`
