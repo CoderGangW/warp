@@ -960,6 +960,9 @@ def build_dll_for_arch(
             opt_undefined = "-Wl,-undefined,dynamic_lookup"
             opt_exclude_libs = ""
             opt_static_runtime = ""
+            # Without it the install name is the path that the library was linked at, the directory it
+            # was built in. Warp loads its libraries by path, so the name only has to be relative.
+            opt_install_name = f"-Wl,-install_name,@rpath/{os.path.basename(dll_path)}"
             if exported_symbols_file is not None:
                 opt_exported_symbols = f'-Wl,-exported_symbols_list,"{exported_symbols_file}"'
         else:
@@ -970,12 +973,13 @@ def build_dll_for_arch(
             opt_static_runtime = (
                 f"-static-libstdc++ -static-libgcc -Wl,--version-script={quote(native_dir + '/warp.map')}"
             )
+            opt_install_name = ""
 
         sanitize_ld = f" -fsanitize={args.sanitize}" if args.sanitize else ""
 
         with ScopedTimer("link", active=args.verbose):
             origin = "@loader_path" if (sys.platform == "darwin") else "$ORIGIN"
-            link_cmd = f"{cpp_compiler} {version} -shared -Wl,-rpath,'{origin}' {opt_static_runtime} {opt_undefined} {opt_exported_symbols} {opt_exclude_libs}{sanitize_ld} -o '{dll_path}' {' '.join(ld_inputs + libs)}"
+            link_cmd = f"{cpp_compiler} {version} -shared -Wl,-rpath,'{origin}' {opt_static_runtime} {opt_undefined} {opt_exported_symbols} {opt_install_name} {opt_exclude_libs}{sanitize_ld} -o '{dll_path}' {' '.join(ld_inputs + libs)}"
             run_cmd(link_cmd)
 
             # Platform-specific paths collect all undefined symbol names.
