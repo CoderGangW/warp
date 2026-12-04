@@ -1422,6 +1422,41 @@ against 0.034 m/s for 0.2 m/s to the side. One of the 1,024 robots fell for each
 the pushes of training 60 against 81. The two runs differ in their random numbers as two
 seeds do, so what of these differences is the option's was not separated.
 
+**Wheels.** A wheel of the fork installs as `warp-lang` in the place of the stock package,
+so that MuJoCo Warp and mjlab, which depend on that name, use it as they are. Its version
+carries a local label, `1.21.0.dev0+metal.1`, which tells the two apart and gives the fork a
+kernel cache of its own. Warp's own packaging builds it, 29 MB for
+`macosx_11_0_arm64`, and it needs no Xcode where it is installed, because the device compiles
+its kernels through the Metal API. An overlay over the stock package, which replaces some of
+its modules when Python starts, would leave the stock package in place, but it has to match
+one release of it exactly, and the fork follows the main branch of Warp.
+
+Before a wheel is released, a script outside the fork installs it into a new environment and
+runs three checks there. The first is this file's tests of the device, as the wheel ships
+them. The second steps models of MuJoCo Warp with 20, 27, 35, 36, and 48 degrees of freedom
+on the CPU and on Metal. The accelerations of the first step are compared with those of
+MuJoCo itself on both devices, because the two run the same code of MuJoCo Warp, and a
+mistake in it shows only against a reference outside it: they were within 6e-3 of
+accelerations of up to 1,700, where the limit is 1e-4 of the largest. After 60 steps the
+positions on the two devices were within 2e-5 and the velocities within 3e-4. A model with 81
+degrees of freedom must raise an error. The arrays of the check hold 512 constraints for each
+world: with the 64 that MuJoCo Warp chose for the model of 48 degrees of freedom, constraints
+were dropped in the order in which threads found them, which differs between the devices,
+and the positions were 0.15 apart after 60 steps.
+
+The third check runs the tests of MuJoCo Warp 4.0.1 with Metal as the default device, and
+those that fail there once more on the CPU. It does not decide a release. Of 530 tests in the
+first six of 32 modules, 439 passed, 63 failed on the CPU as well, and 28 failed on Metal
+only: 7 in the tests of the BVH, which the device does not have, 16 in the tests of the
+collision driver, the primitive collisions, and the constraints, and 5 of the convex
+collisions, of which three find one contact between a capsule and a mesh where two are
+expected, one returns a distance of 0 for two meshes that overlap by 0.107, and one misses its
+tolerance by 7e-8. The seventh module, `derivative_test`, never returned.
+After it had run for about six minutes the window server stopped answering inside the GPU
+driver, and macOS restarted the machine two minutes later, as its watchdog does. The limit
+on the time of a module ended nothing, since it ends a process and not what the GPU is
+doing. Which kernel it was is not known, and the remaining modules have not been run.
+
 ## Later stages
 
 - **Tile kernels.** The tile functions that have no version for blocks of several threads, of
@@ -1461,4 +1496,8 @@ seeds do, so what of these differences is the option's was not separated.
 - **More of the tile library.** The remaining tile operations, and tiles of more dimensions.
 - **Allocation.** Sub-allocate small arrays from a heap, since each buffer takes at least a page.
 - **Reverse mode.** Needs structured replacements for the `goto` in replay and reverse code.
+- **Kernels that do not end.** A kernel that keeps the GPU busy stalls the window server, and
+  macOS restarts the machine after two minutes, see [Testing Strategy](#testing-strategy). A
+  test of the device that is new should run alone, with a limit of seconds, and the kernel
+  of `derivative_test` of MuJoCo Warp that did this has to be found that way.
 - **Build.** The CMake build does not compile `metal.mm` yet and gets the stubs.
