@@ -1410,6 +1410,18 @@ with the workers choosing and 78.1 and 80.1 with the trainer, and between iterat
 100 it was 40.5 and 39.9 against 35.8 and 40.8. The mean length of an episode over
 iterations 100 to 150 was 831 and 822 steps against 816 and 824.
 
+A run of 3,000 iterations with the workers choosing then took 1 h 30 min by the clock and
+ended without a NaN, where the first run of that length, above, took 2 h 51 min. Over spans
+of 500 iterations the mean rewards of the two runs are within 1% of each other up to
+iteration 2,500, and over the last 500 the later run logged 110.4 against 113.7, with 0.68
+against 0.73 for following a commanded turn. Rolled out as the first policy was, with 128
+robots for each command, the policy of the later run walks at 0.213 m/s for a command of
+0.4 m/s forward where the first walks at 0.234 m/s, turns at 0.39 against 0.21 rad/s for a
+command of 0.5 rad/s and at 0.82 rad/s for 1 rad/s, as the first does, and moves at 0.053
+against 0.034 m/s for 0.2 m/s to the side. One of the 1,024 robots fell for each, and with
+the pushes of training 60 against 81. The two runs differ in their random numbers as two
+seeds do, so what of these differences is the option's was not separated.
+
 ## Later stages
 
 - **Tile kernels.** The tile functions that have no version for blocks of several threads, of
