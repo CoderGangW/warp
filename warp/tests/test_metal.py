@@ -499,6 +499,35 @@ def tile_function_kernel(x: wp.array2d[float], sums: wp.array[float], blocks: wp
     blocks[i] = wp.block_dim()
 
 
+@wp.func
+def tile_weighted(terms: Any, scale: float):
+    return (terms[0] + 2.0 * terms[1] + 3.0 * terms[3]) * scale
+
+
+@wp.kernel
+def tile_argument_kernel(x: wp.array2d[float], out: wp.array[float], extremes: wp.array2d[int], blocks: wp.array[int]):
+    i = wp.tid()
+    register = wp.tile_load(x[i], shape=TILE)
+    shared = wp.tile_zeros(shape=(TILE,), dtype=float, storage="shared")
+    for k in range(TILE):
+        wp.tile_scatter_masked(shared, k, 2.0 * x[i, k], True)
+    out[i] = tile_weighted(register, 1.0) + tile_weighted(shared, 10.0)
+    extremes[i, 0] = wp.tile_argmin(register)[0]
+    extremes[i, 1] = wp.tile_argmax(register)[0]
+    blocks[i] = wp.block_dim()
+
+
+@wp.kernel
+def tile_lanes_kernel(x: wp.array2d[float], out: wp.array[float]):
+    i, lane = wp.tid()
+    terms = wp.tile_zeros(shape=(TILE,), dtype=float, storage="shared")
+    for k in range(TILE):
+        wp.tile_scatter_masked(terms, k, x[i, k], lane == 0)
+    # the lanes of a block divide the entries among them
+    for k in range(lane, TILE, wp.block_dim()):
+        wp.atomic_add(out, i, tile_weighted(terms, float(k)) + 1.0)
+
+
 LARGE_TILE = 96
 
 
@@ -1278,6 +1307,45 @@ class TestMetal(unittest.TestCase):
         )
         np.testing.assert_array_equal(blocks.numpy(), 1)
         np.testing.assert_array_equal(out.numpy(), a.transpose(0, 2, 1))
+
+    def test_tile_arguments(self):
+        """A function takes a tile in blocks of one thread, where ``wp.tile_argmin()`` and ``wp.tile_argmax()`` run."""
+        count = 4
+        x = np.random.default_rng(42).permutation(count * TILE).reshape(count, TILE).astype(np.float32)
+
+        def run(device):
+            out = wp.zeros(count, dtype=float, device=device)
+            extremes = wp.zeros((count, 2), dtype=int, device=device)
+            blocks = wp.zeros(count, dtype=int, device=device)
+            inputs = [wp.array(x, dtype=float, device=device)]
+            outputs = [out, extremes, blocks]
+            wp.launch_tiled(
+                tile_argument_kernel, dim=[count], inputs=inputs, outputs=outputs, block_dim=32, device=device
+            )
+            if device == "metal":
+                np.testing.assert_array_equal(blocks.numpy(), 1)
+            return out.numpy(), extremes.numpy()
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        np.testing.assert_array_equal(metal[0], cpu[0])
+        np.testing.assert_array_equal(metal[0], 21.0 * (x[:, 0] + 2.0 * x[:, 1] + 3.0 * x[:, 3]))
+        np.testing.assert_array_equal(metal[1], cpu[1])
+        np.testing.assert_array_equal(metal[1], np.stack([x.argmin(axis=1), x.argmax(axis=1)], axis=1))
+
+    def test_lane_dimension(self):
+        """A launch whose last dimension is the block size gives a kernel that runs in blocks of one thread one lane."""
+        count = 4
+        x = np.random.default_rng(42).permutation(count * TILE).reshape(count, TILE).astype(np.float32)
+        expected = (x[:, 0] + 2.0 * x[:, 1] + 3.0 * x[:, 3]) * np.arange(TILE).sum() + TILE
+        inputs = [wp.array(x, dtype=float, device="metal")]
+
+        out = wp.zeros(count, dtype=float, device="metal")
+        wp.launch(tile_lanes_kernel, dim=(count, 32), inputs=inputs, outputs=[out], block_dim=32, device="metal")
+        np.testing.assert_array_equal(out.numpy(), expected)
+
+        out.zero_()
+        wp.launch_tiled(tile_lanes_kernel, dim=[count], inputs=inputs, outputs=[out], block_dim=32, device="metal")
+        np.testing.assert_array_equal(out.numpy(), expected)
 
     def test_unsupported_block_size(self):
         """A block cannot have more threads than a threadgroup."""

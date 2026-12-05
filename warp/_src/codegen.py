@@ -8309,6 +8309,28 @@ def _metal_cooperative_tile_functions() -> frozenset[str]:
     return frozenset(re.findall(r"\b(tile\w*)\(", re.sub(r"//.*", "", section)))
 
 
+def metal_kernel_depends_on_block(adj) -> builtins.bool:
+    """Return whether what a kernel computes depends on the block of threads that it runs in.
+
+    It does if the kernel, or a function that it calls, has a tile, which the threads of a block share or
+    spread over them, or reads ``wp.block_dim()``.
+    """
+    pending = [adj]
+    seen = set()
+    while pending:
+        adj = pending.pop()
+        if adj in seen:
+            continue
+        seen.add(adj)
+        used = (*adj.args, *adj.variables, *(adj.return_var or ()))
+        if any(is_tile(var.type) or is_tile_stack(var.type) for var in used):
+            return True
+        if "builtin_block_dim()" in "\n".join(adj.blocks[0].body_forward):
+            return True
+        pending.extend(function.adj for function in adj.called_user_functions)
+    return False
+
+
 def metal_kernel_cooperates(adj, max_threadgroup_bytes: int) -> builtins.bool:
     """Return whether the threads of a block can cooperate on the tiles of a kernel on a Metal device.
 
@@ -9182,7 +9204,8 @@ def codegen_func(
         if is_tile(arg.type) or is_tile_stack(arg.type):
             tname = f"tile_{arg.label}"
             template_params.append(tname)
-            s = f"{tname}& {arg.emit()}"
+            # Metal needs an address space on references, and a tile is a local of the caller.
+            s = f"{'thread ' if device == 'metal' else ''}{tname}& {arg.emit()}"
         else:
             s = f"{arg.ctype()} {arg.emit()}"
         forward_args.append(s)

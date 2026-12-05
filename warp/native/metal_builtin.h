@@ -1971,6 +1971,31 @@ template <typename TileK, typename TileV> inline void tile_sort(thread TileK& ke
     }
 }
 
+// The index of the smallest and of the largest element: the first one where several are equal.
+template <typename Tile>
+inline tile_register_t<int, tile_layout_register_t<tile_shape_t<1>>> tile_argmin(const thread Tile& t)
+{
+    tile_register_t<int, tile_layout_register_t<tile_shape_t<1>>> out;
+    out.data[0] = 0;
+#pragma clang loop unroll(disable)
+    for (int i = 1; i < int(Tile::Size); ++i)
+        if (tile_get(t, i) < tile_get(t, out.data[0]))
+            out.data[0] = i;
+    return out;
+}
+
+template <typename Tile>
+inline tile_register_t<int, tile_layout_register_t<tile_shape_t<1>>> tile_argmax(const thread Tile& t)
+{
+    tile_register_t<int, tile_layout_register_t<tile_shape_t<1>>> out;
+    out.data[0] = 0;
+#pragma clang loop unroll(disable)
+    for (int i = 1; i < int(Tile::Size); ++i)
+        if (tile_get(t, i) > tile_get(t, out.data[0]))
+            out.data[0] = i;
+    return out;
+}
+
 template <typename TileA, typename TileB> inline void tile_add_inplace(thread TileA& a, const thread TileB& b)
 {
 #pragma clang loop unroll(disable)

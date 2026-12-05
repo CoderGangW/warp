@@ -5002,11 +5002,12 @@ class Module:
         return self._tid_extent_limits[cache_key]
 
     @synchronized(_codegen_lock)
-    def _get_metal_block_dim(self, kernel: Kernel, block_dim: int, max_threadgroup_bytes: int) -> int:
+    def _get_metal_block_dim(self, kernel: Kernel, block_dim: int, max_threadgroup_bytes: int) -> tuple[int, bool]:
         """Return the block dimension that a Metal launch asking for ``block_dim`` runs a kernel with.
 
         That is ``block_dim`` if the threads of a block can cooperate on the kernel's tiles, and 1
-        otherwise, see :func:`warp._src.codegen.metal_kernel_cooperates`.
+        otherwise, see :func:`warp._src.codegen.metal_kernel_cooperates`. It comes with whether the
+        kernel depends on its block, see :func:`warp._src.codegen.metal_kernel_depends_on_block`.
 
         Held under ``_codegen_lock`` for the reason given in :meth:`_get_kernel_tid_extent_limit`.
         """
@@ -5018,7 +5019,8 @@ class Module:
             builder_options = self.resolved_options[block_dim] | {"output_arch": None}
             kernel.adj.build(None, builder_options)
             cooperates = warp._src.codegen.metal_kernel_cooperates(kernel.adj, max_threadgroup_bytes)
-            self._metal_block_dims[cache_key] = block_dim if cooperates else 1
+            depends = warp._src.codegen.metal_kernel_depends_on_block(kernel.adj)
+            self._metal_block_dims[cache_key] = (block_dim if cooperates else 1, depends)
 
         return self._metal_block_dims[cache_key]
 
@@ -11924,20 +11926,23 @@ def _load_metal_kernel(kernel, device, block_dim):
 
     A launch that asks for blocks of several threads gets them if the threads can cooperate on the
     kernel's tiles, which :func:`warp._src.codegen.metal_kernel_cooperates` checks and the build of the
-    module for that block dimension confirms. Any other launch runs with one thread in each block.
+    module for that block dimension confirms. Any other launch runs with one thread in each block. The
+    third value returned is whether such a launch runs a kernel that depends on its block.
     """
     module = kernel.module
+    depends = False
     if block_dim is not None and block_dim > 1:
         limit = runtime.core.wp_metal_max_threadgroup_memory()
-        if module._get_metal_block_dim(kernel, block_dim, limit) > 1:
+        cooperative_block_dim, depends = module._get_metal_block_dim(kernel, block_dim, limit)
+        if cooperative_block_dim > 1:
             module_exec = module.load(device, block_dim)
             unsupported = module_exec.meta.get("metal_unsupported", {}) if module_exec else {}
             if module_exec and module_exec.get_kernel_mangled_name(kernel) not in unsupported:
-                return module_exec, block_dim
+                return module_exec, block_dim, False
             # The kernel does not compile for blocks of several threads, which later launches need not try again.
-            module._metal_block_dims[(block_dim, kernel.hash)] = 1
+            module._metal_block_dims[(block_dim, kernel.hash)] = (1, depends)
 
-    return module.load(device, 1), 1
+    return module.load(device, 1), 1, depends
 
 
 def _launch_metal(kernel, hooks, params, bounds, device, block_dim):
@@ -12776,7 +12781,12 @@ def launch(
           256 when :attr:`warp.config.enable_cpu_blocks` is ``True`` and to 1
           otherwise. Explicit CPU values from 2 through 1024 are honored when
           the setting is enabled and otherwise resolve to 1. An explicit 1
-          selects one logical thread per block on either device.
+          selects one logical thread per block on either device. On a Metal
+          device, a kernel gets blocks of this size if its threads can
+          cooperate on its tiles, and one thread per block otherwise. A last
+          dimension of ``dim`` that equals ``block_dim`` then becomes 1 for a
+          kernel that has tiles or reads :func:`warp.block_dim`, as in
+          :func:`warp.launch_tiled`.
     """
 
     init()
@@ -12828,7 +12838,7 @@ def launch(
         # delay load modules, including new overload if needed
         try:
             if device.is_metal:
-                module_exec, block_dim = _load_metal_kernel(kernel, device, requested_block_dim)
+                module_exec, block_dim, depends_on_block = _load_metal_kernel(kernel, device, requested_block_dim)
             else:
                 module_exec = kernel.module.load(device, block_dim)
         except Exception as error:
@@ -12844,6 +12854,11 @@ def launch(
             # the trailing lane dimension of wp.launch_tiled()
             dim = (*dim, block_dim)
             total_dim_size *= block_dim
+        elif device.is_metal and depends_on_block and len(dim) > 1 and dim[-1] == requested_block_dim:
+            # A last dimension of the block size is the lane dimension of wp.launch_tiled() written out. The
+            # kernel depends on its block and runs with one thread in each, so it gets one lane, as it would there.
+            dim = (*dim[:-1], block_dim)
+            total_dim_size = total_dim_size // requested_block_dim * block_dim
 
         if not kernel.grid_stride and device.is_cuda:
             if max_blocks > 0:

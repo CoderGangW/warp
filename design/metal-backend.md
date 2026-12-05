@@ -361,10 +361,13 @@ itself where a map broadcasts a scalar.
 The header covers the tile operations that MuJoCo Warp uses: loading and storing with
 `wp.tile_load()`, `wp.tile_load_indexed()`, and `wp.tile_store()`, construction, the views
 above, element access, maps and reductions, `wp.tile_matmul()`, `wp.tile_scan_inclusive()`,
-`wp.tile_sort()`, `wp.tile_assign()`, `wp.tile_diag_add()`, and the Cholesky factorization, in
-place and into a new tile, and solve in both fill modes. Tiles have one or two dimensions. A
-kernel that uses any other tile operation is left out of its module like any kernel that uses
-a builtin the header lacks.
+`wp.tile_sort()`, `wp.tile_assign()`, `wp.tile_diag_add()`, `wp.tile_argmin()` and
+`wp.tile_argmax()`, and the Cholesky factorization, in place and into a new tile, and solve in
+both fill modes. Tiles have one or two dimensions. A kernel that uses any other tile operation
+is left out of its module like any kernel that uses a builtin the header lacks.
+
+A function takes a tile through a template parameter and a reference, which gets the address
+space `thread`, since the tile is a local variable of the caller.
 
 `wp.tile_sort()` is an insertion sort. The other devices use bitonic and radix sorts, which
 pay off for tiles far larger than the tens of elements that MuJoCo Warp sorts.
@@ -468,6 +471,16 @@ dimension once the block size is known. The native launch dispatches threadgroup
 `block_dim` threads, and fails with an error if a threadgroup of the kernel cannot have that
 many, which is 1,024 on the Apple M3 Max. `wp.launch()` with a `block_dim` works alike for a
 kernel that builds a tile from the values of its threads with `wp.tile()`.
+
+A `wp.launch()` whose last dimension is its `block_dim` is `wp.launch_tiled()` written out, as
+the documentation of that function says. Its kernel then expects as many lanes as
+`wp.block_dim()` returns, which one thread in each block does not give it: the sparse solver
+of MuJoCo Warp for elliptic cones divides the entries of a matrix among `wp.block_dim()`
+lanes, launches one lane on the CPU only, and added most entries several times on Metal. Such
+a launch therefore gets a last dimension of 1 if its kernel runs with one thread in each block
+and depends on its block, which `metal_kernel_depends_on_block()` decides: the kernel, or a
+function that it calls, has a tile or reads `wp.block_dim()`. A launch of one dimension is left
+as it is, since that dimension can count the data.
 
 **What larger blocks gain.** One thread per block makes a tiled kernel as slow as one GPU
 thread, which runs serial code far slower than a CPU core does, and that time hardly depends
@@ -1089,8 +1102,11 @@ a launch coordinate reduces a tile that is larger than its block and stores the 
 one thread, and a plain launch with a block size sums the values that the threads of each
 block hold. A kernel that sorts a tile, one that calls a function which creates a tile, and
 one that loads a 96x96 tile, which is more than the threadgroup memory of the Apple M3 Max
-holds, run with one thread in each block and agree with the CPU. A block size above the
-threads of a threadgroup raises an error.
+holds, run with one thread in each block and agree with the CPU. So does a kernel that passes
+a register tile and a shared tile to a function and finds the smallest and the largest element
+of a tile. A kernel that divides entries among the lanes of its block gets one lane from a
+plain launch whose last dimension is the block size. A block size above the threads of a
+threadgroup raises an error.
 
 The whole steps of MuJoCo Warp for the humanoid and the Unitree G1, and the observations of
 the two mjlab tasks, were compared with the CPU as for the earlier stages and differ by the
@@ -1616,6 +1632,19 @@ of 2,657 tests passed, 40 of them skipped, with 1,068 failures on Metal only, ev
 them an error from the list above, and the same 27 on the CPU as well. The five models of the
 gate pass as before.
 
+Two of the errors in the list were removed next. A function that takes a tile compiles in
+blocks of one thread, and the header has `wp.tile_argmin()` and `wp.tile_argmax()`, see
+[Tiles](#tiles). The sparse solver with elliptic cones then ran for the first time, and 8 tests
+of `solver_test` got results that differ from those of the CPU, because the launch gave the
+kernel the 32 lanes of a block that it did not have. With one lane, as described there, they
+agree. The ray casts need a mesh after `wp.tile_argmin()`, so their 21 tests fail as before
+with another error. The 32 modules ran again: 1,590 of 2,657 tests passed, 40 of them skipped,
+with 1,047 failures on Metal only and the same 27 on the CPU as well. None of the 1,047 is a
+result that differs: 740 are a vector or matrix of more than 32 components, 133 a BVH, a mesh,
+or a texture, 123 `wp.capture_while()` or `wp.capture_if()` inside a graph, 27 deterministic
+mode, 11 the tile operations of models of more than 48 degrees of freedom, 8 the sort on the
+host, and 5 others. The five models of the gate pass.
+
 ## Later stages
 
 - **Tile kernels.** The tile functions that have no version for blocks of several threads, of
@@ -1657,6 +1686,7 @@ gate pass as before.
 - **Reverse mode.** Needs structured replacements for the `goto` in replay and reverse code.
 - **Kernels that do not end.** The [loop limit](#loop-limit) is off unless it is set, and it
   does not count the loops of `metal_builtin.h` and of native snippets.
-- **MuJoCo Warp.** An error that names the cause when a kernel in blocks of one thread passes a
-  tile to a function, see [Testing Strategy](#testing-strategy).
+- **MuJoCo Warp.** The sparse solver with elliptic cones runs with one thread in each block.
+  Blocks of several threads need `wp.tile_scatter_masked()` for them and a function that reads
+  a shared tile, see [Tiles](#tiles).
 - **Build.** The CMake build does not compile `metal.mm` yet and gets the stubs.
