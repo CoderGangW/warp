@@ -3957,7 +3957,7 @@ class ModuleBuilder:
                 generated.append(func.native_func)
             passed = [arg.type for arg in func.adj.args] + [var.type for var in func.adj.return_var or ()]
             if func_source and any(
-                warp._src.types.is_tile(t) or _metal_largest_value(t) > _METAL_INLINE_COMPONENTS for t in passed
+                warp._src.types.is_tile(t) or _metal_passed_components(t) > _METAL_INLINE_COMPONENTS for t in passed
             ):
                 func_source = _METAL_INLINE_BEGIN + func_source + _METAL_INLINE_END
             functions.append([func.native_func, func.key, func_source, reason])
@@ -4200,8 +4200,8 @@ class ModuleBuilder:
 _METAL_UNSUPPORTED_PREFIX = "// kernels that Metal cannot run: "
 
 # A generated function is inlined into its callers, like the functions of the runtime header, if
-# it takes or returns a vector or matrix of more components than this, or a tile. metal_builtin.h
-# explains why. Inlining every function would make the kernels of large modules too big to
+# it takes or returns a value of more components than this, or a tile. A struct counts with all
+# that it holds, since it is passed as one value. metal_builtin.h explains why. Inlining every function would make the kernels of large modules too big to
 # compile in reasonable time.
 _METAL_INLINE_BEGIN = "#pragma clang attribute push(__attribute__((always_inline)), apply_to = function)\n"
 _METAL_INLINE_END = "#pragma clang attribute pop\n"
@@ -4218,6 +4218,15 @@ def _metal_largest_value(t) -> int:
     if warp._src.types.type_is_struct(t):
         return max((_metal_largest_value(var.type) for var in t.vars.values()), default=0)
     return 0
+
+
+def _metal_passed_components(t) -> int:
+    """Return the number of scalars that a value of type ``t`` holds, as it is passed to a function."""
+    if warp._src.types.type_is_composite(t):
+        return t._length_
+    if warp._src.types.type_is_struct(t):
+        return sum(_metal_passed_components(var.type) for var in t.vars.values())
+    return 1
 
 
 def _metal_compile_diagnostics(source: str, fast_math: bool) -> str | None:

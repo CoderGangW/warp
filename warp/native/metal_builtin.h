@@ -34,6 +34,11 @@
 // Reads with a constant index miss what a loop stored in an array of more than 32 elements, so
 // code generation rejects vectors and matrices of that size. Tiles are larger, and are accessed
 // through the loops of this file.
+//
+// A read with a variable index misses what a copy stored in an array that was filled with zeros
+// before, in some large kernels. The default constructors of vec_t and mat_t are therefore
+// defaulted: vec_t() is still zero, while a variable that generated code declares and assigns
+// later is not filled first.
 #define WP_NO_UNROLL _Pragma("clang loop unroll(disable)")
 #define WP_NOINLINE
 #define WP_FORCEINLINE inline __attribute__((always_inline))
@@ -67,6 +72,10 @@
 #define __builtin_clzll(x) ((int)metal::clz((ulong)(x)))
 
 #pragma clang attribute push(__attribute__((always_inline)), apply_to = function)
+
+// Keeps a * b + c two operations, as the compiler of CPU kernels does, so that sums of products
+// such as dot() and cross() give the same bits on both devices.
+#pragma STDC FP_CONTRACT OFF
 
 namespace wp {
 
@@ -155,7 +164,8 @@ inline float step(float x) { return x < 0.0f ? 1.0f : 0.0f; }
 inline float nonzero(float x) { return x == 0.0f ? 0.0f : 1.0f; }
 
 inline float abs(float x) { return metal::fabs(x); }
-inline float sqrt(float x) { return metal::sqrt(x); }
+// The default sqrt() is up to 2 ulp off. This one is correctly rounded, as IEEE 754 requires.
+inline float sqrt(float x) { return metal::precise::sqrt(x); }
 inline float sin(float x) { return metal::sin(x); }
 inline float cos(float x) { return metal::cos(x); }
 inline float tan(float x) { return metal::tan(x); }
@@ -221,10 +231,8 @@ template <unsigned Length, typename Type> struct initializer_array {
 template <unsigned Length, typename Type> struct vec_t {
     Type c[Length < 1 ? 1 : Length];
 
-    inline vec_t()
-        : c()
-    {
-    }
+    // Defaulted, so that a variable that is only declared is not filled with zeros: see the top.
+    vec_t() = default;
 
     inline vec_t(Type s)
     {
@@ -292,7 +300,7 @@ template <unsigned Length, typename Type> inline bool operator==(vec_t<Length, T
 #define WP_VEC_UNARY(name)                                                                       \
     template <unsigned Length, typename Type> inline vec_t<Length, Type> name(vec_t<Length, Type> a) \
     {                                                                                            \
-        vec_t<Length, Type> ret;                                                                 \
+        vec_t<Length, Type> ret{};                                                                 \
         for (unsigned i = 0; i < Length; ++i)                                                    \
             ret[i] = name(a[i]);                                                                 \
         return ret;                                                                              \
@@ -302,7 +310,7 @@ template <unsigned Length, typename Type> inline bool operator==(vec_t<Length, T
     template <unsigned Length, typename Type>                                                    \
     inline vec_t<Length, Type> name(vec_t<Length, Type> a, vec_t<Length, Type> b)                \
     {                                                                                            \
-        vec_t<Length, Type> ret;                                                                 \
+        vec_t<Length, Type> ret{};                                                                 \
         for (unsigned i = 0; i < Length; ++i)                                                    \
             ret[i] = scalar_name(a[i], b[i]);                                                    \
         return ret;                                                                              \
@@ -327,7 +335,7 @@ WP_VEC_BINARY(rshift, rshift)
 
 template <unsigned Length, typename Type> inline vec_t<Length, Type> mul(vec_t<Length, Type> a, Type s)
 {
-    vec_t<Length, Type> ret;
+    vec_t<Length, Type> ret {};
     for (unsigned i = 0; i < Length; ++i)
         ret[i] = a[i] * s;
     return ret;
@@ -340,7 +348,7 @@ template <unsigned Length, typename Type> inline vec_t<Length, Type> mul(Type s,
 
 template <unsigned Length, typename Type> inline vec_t<Length, Type> div(vec_t<Length, Type> a, Type s)
 {
-    vec_t<Length, Type> ret;
+    vec_t<Length, Type> ret {};
     for (unsigned i = 0; i < Length; ++i)
         ret[i] = a[i] / s;
     return ret;
@@ -348,7 +356,7 @@ template <unsigned Length, typename Type> inline vec_t<Length, Type> div(vec_t<L
 
 template <unsigned Length, typename Type> inline vec_t<Length, Type> div(Type s, vec_t<Length, Type> a)
 {
-    vec_t<Length, Type> ret;
+    vec_t<Length, Type> ret {};
     for (unsigned i = 0; i < Length; ++i)
         ret[i] = s / a[i];
     return ret;
@@ -373,7 +381,7 @@ template <unsigned Length, typename Type> inline Type length(vec_t<Length, Type>
 template <unsigned Length, typename Type> inline vec_t<Length, Type> normalize(vec_t<Length, Type> a)
 {
     Type l = length(a);
-    vec_t<Length, Type> ret;
+    vec_t<Length, Type> ret {};
     if (l > Type(0)) {
         for (unsigned i = 0; i < Length; ++i)
             ret[i] = a[i] / l;
@@ -464,10 +472,8 @@ template <typename Type> inline vec_t<3, Type> spatial_bottom(vec_t<6, Type> a)
 template <unsigned Rows, unsigned Cols, typename Type> struct mat_t {
     Type data[Rows < 1 ? 1 : Rows][Cols < 1 ? 1 : Cols];
 
-    inline mat_t()
-        : data()
-    {
-    }
+    // Defaulted for the same reason as that of vec_t.
+    mat_t() = default;
 
     inline mat_t(Type s)
     {
@@ -580,7 +586,7 @@ template <unsigned Rows, unsigned Cols, typename Type> struct mat_t {
 
     inline vec_t<Cols, Type> get_row(int index) const
     {
-        vec_t<Cols, Type> ret;
+        vec_t<Cols, Type> ret {};
         for (unsigned j = 0; j < Cols; ++j)
             ret[j] = data[index][j];
         return ret;
@@ -594,7 +600,7 @@ template <unsigned Rows, unsigned Cols, typename Type> struct mat_t {
 
     inline vec_t<Rows, Type> get_col(int index) const
     {
-        vec_t<Rows, Type> ret;
+        vec_t<Rows, Type> ret {};
         for (unsigned i = 0; i < Rows; ++i)
             ret[i] = data[i][index];
         return ret;
@@ -622,7 +628,7 @@ WP_MAT bool operator==(WP_MAT_T a, WP_MAT_T b)
 #define WP_MAT_BINARY(name, scalar_name)                                                         \
     WP_MAT WP_MAT_T name(WP_MAT_T a, WP_MAT_T b)                                                 \
     {                                                                                            \
-        WP_MAT_T ret;                                                                            \
+        WP_MAT_T ret{};                                                                            \
         for (unsigned i = 0; i < Rows; ++i)                                                      \
             for (unsigned j = 0; j < Cols; ++j)                                                  \
                 ret.data[i][j] = scalar_name(a.data[i][j], b.data[i][j]);                        \
@@ -636,7 +642,7 @@ WP_MAT_BINARY(cw_div, div)
 
 WP_MAT WP_MAT_T neg(WP_MAT_T a)
 {
-    WP_MAT_T ret;
+    WP_MAT_T ret {};
     for (unsigned i = 0; i < Rows; ++i)
         for (unsigned j = 0; j < Cols; ++j)
             ret.data[i][j] = -a.data[i][j];
@@ -645,7 +651,7 @@ WP_MAT WP_MAT_T neg(WP_MAT_T a)
 
 WP_MAT WP_MAT_T mul(WP_MAT_T a, Type s)
 {
-    WP_MAT_T ret;
+    WP_MAT_T ret {};
     for (unsigned i = 0; i < Rows; ++i)
         for (unsigned j = 0; j < Cols; ++j)
             ret.data[i][j] = a.data[i][j] * s;
@@ -656,7 +662,7 @@ WP_MAT WP_MAT_T mul(Type s, WP_MAT_T a) { return mul(a, s); }
 
 WP_MAT WP_MAT_T div(WP_MAT_T a, Type s)
 {
-    WP_MAT_T ret;
+    WP_MAT_T ret {};
     for (unsigned i = 0; i < Rows; ++i)
         for (unsigned j = 0; j < Cols; ++j)
             ret.data[i][j] = a.data[i][j] / s;
@@ -687,7 +693,7 @@ inline float muladd(float a, float b, float c) { return metal::fma(a, b, c); }
 template <unsigned Rows, unsigned Cols, unsigned ColsOut, typename Type>
 inline mat_t<Rows, ColsOut, Type> mul(mat_t<Rows, Cols, Type> a, mat_t<Cols, ColsOut, Type> b)
 {
-    mat_t<Rows, ColsOut, Type> ret;
+    mat_t<Rows, ColsOut, Type> ret {};
     for (unsigned i = 0; i < Rows; ++i)
         for (unsigned j = 0; j < ColsOut; ++j) {
             Type sum(0);
@@ -700,7 +706,7 @@ inline mat_t<Rows, ColsOut, Type> mul(mat_t<Rows, Cols, Type> a, mat_t<Cols, Col
 
 WP_MAT mat_t<Cols, Rows, Type> transpose(WP_MAT_T a)
 {
-    mat_t<Cols, Rows, Type> ret;
+    mat_t<Cols, Rows, Type> ret {};
     for (unsigned i = 0; i < Rows; ++i)
         for (unsigned j = 0; j < Cols; ++j)
             ret.data[j][i] = a.data[i][j];
@@ -709,7 +715,7 @@ WP_MAT mat_t<Cols, Rows, Type> transpose(WP_MAT_T a)
 
 WP_MAT WP_MAT_T outer(vec_t<Rows, Type> a, vec_t<Cols, Type> b)
 {
-    WP_MAT_T ret;
+    WP_MAT_T ret {};
     for (unsigned i = 0; i < Rows; ++i)
         for (unsigned j = 0; j < Cols; ++j)
             ret.data[i][j] = a[i] * b[j];
@@ -718,7 +724,7 @@ WP_MAT WP_MAT_T outer(vec_t<Rows, Type> a, vec_t<Cols, Type> b)
 
 template <unsigned Rows, typename Type> inline mat_t<Rows, Rows, Type> diag(vec_t<Rows, Type> d)
 {
-    mat_t<Rows, Rows, Type> ret;
+    mat_t<Rows, Rows, Type> ret {};
     for (unsigned i = 0; i < Rows; ++i)
         ret.data[i][i] = d[i];
     return ret;
@@ -726,7 +732,7 @@ template <unsigned Rows, typename Type> inline mat_t<Rows, Rows, Type> diag(vec_
 
 template <unsigned Rows, typename Type> inline vec_t<Rows, Type> get_diag(mat_t<Rows, Rows, Type> m)
 {
-    vec_t<Rows, Type> ret;
+    vec_t<Rows, Type> ret {};
     for (unsigned i = 0; i < Rows; ++i)
         ret[i] = m.data[i][i];
     return ret;
@@ -734,7 +740,7 @@ template <unsigned Rows, typename Type> inline vec_t<Rows, Type> get_diag(mat_t<
 
 template <unsigned Rows, typename Type> inline mat_t<Rows, Rows, Type> identity()
 {
-    mat_t<Rows, Rows, Type> ret;
+    mat_t<Rows, Rows, Type> ret {};
     for (unsigned i = 0; i < Rows; ++i)
         ret.data[i][i] = Type(1);
     return ret;
@@ -856,7 +862,7 @@ inline bool slice_contains(slice_t slice, int i) { return slice.step < 0 ? i > s
 template <unsigned SliceLength, unsigned Length, typename Type>
 inline vec_t<SliceLength, Type> extract(const thread vec_t<Length, Type>& a, slice_t slice)
 {
-    vec_t<SliceLength, Type> ret;
+    vec_t<SliceLength, Type> ret {};
     int ii = 0;
     for (int i = slice.start; slice_contains(slice, i); i += slice.step)
         ret.c[ii++] = a.c[i];
@@ -867,7 +873,7 @@ template <unsigned RowSliceLength, unsigned Rows, unsigned Cols, typename Type>
 inline vec_t<RowSliceLength, Type> extract(const thread WP_MAT_T& m, slice_t row_slice, int col)
 {
     col = col_index(m, col);
-    vec_t<RowSliceLength, Type> ret;
+    vec_t<RowSliceLength, Type> ret {};
     int ii = 0;
     for (int i = row_slice.start; slice_contains(row_slice, i); i += row_slice.step)
         ret.c[ii++] = m.data[i][col];
@@ -878,7 +884,7 @@ template <unsigned ColSliceLength, unsigned Rows, unsigned Cols, typename Type>
 inline vec_t<ColSliceLength, Type> extract(const thread WP_MAT_T& m, int row, slice_t col_slice)
 {
     row = row_index(m, row);
-    vec_t<ColSliceLength, Type> ret;
+    vec_t<ColSliceLength, Type> ret {};
     int ii = 0;
     for (int j = col_slice.start; slice_contains(col_slice, j); j += col_slice.step)
         ret.c[ii++] = m.data[row][j];
@@ -1139,7 +1145,7 @@ inline void jacobi_conjugation(
 // A 3x3 product whose sums are not fused, which is how svd.h forms its products.
 template <typename Type> inline mat_t<3, 3, Type> mul_unfused(mat_t<3, 3, Type> a, mat_t<3, 3, Type> b)
 {
-    mat_t<3, 3, Type> ret;
+    mat_t<3, 3, Type> ret {};
     for (unsigned i = 0; i < 3; ++i)
         for (unsigned j = 0; j < 3; ++j)
             ret.data[i][j] = a.data[i][0] * b.data[0][j] + a.data[i][1] * b.data[1][j] + a.data[i][2] * b.data[2][j];
@@ -1573,7 +1579,7 @@ WP_MAT device Type* indexref(device WP_MAT_T* m, int row, int col)
 template <unsigned Length, typename Type>
 inline vec_t<Length, Type> atomic_add(device vec_t<Length, Type>* address, vec_t<Length, Type> value)
 {
-    vec_t<Length, Type> ret;
+    vec_t<Length, Type> ret {};
     for (unsigned i = 0; i < Length; ++i)
         ret.c[i] = atomic_add(&address->c[i], value.c[i]);
     return ret;
@@ -1582,7 +1588,7 @@ inline vec_t<Length, Type> atomic_add(device vec_t<Length, Type>* address, vec_t
 template <unsigned Length, typename Type>
 inline vec_t<Length, Type> atomic_sub(device vec_t<Length, Type>* address, vec_t<Length, Type> value)
 {
-    vec_t<Length, Type> ret;
+    vec_t<Length, Type> ret {};
     for (unsigned i = 0; i < Length; ++i)
         ret.c[i] = atomic_sub(&address->c[i], value.c[i]);
     return ret;
@@ -1590,7 +1596,7 @@ inline vec_t<Length, Type> atomic_sub(device vec_t<Length, Type>* address, vec_t
 
 WP_MAT WP_MAT_T atomic_add(device WP_MAT_T* address, WP_MAT_T value)
 {
-    WP_MAT_T ret;
+    WP_MAT_T ret {};
     for (unsigned i = 0; i < Rows; ++i)
         for (unsigned j = 0; j < Cols; ++j)
             ret.data[i][j] = atomic_add(&address->data[i][j], value.data[i][j]);

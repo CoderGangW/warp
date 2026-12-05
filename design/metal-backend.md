@@ -315,6 +315,23 @@ semantics of the native headers, including the order in which sums accumulate an
 multiply-add of the matrix product, so that results stay within rounding of the CPU. Functions
 take these values by copy, which avoids an address space on most parameters.
 
+Two settings make the arithmetic of the header give the same bits as on the CPU. `#pragma STDC
+FP_CONTRACT OFF` keeps a product and a sum two operations, as the compiler of CPU kernels does:
+without it the sums of products in `wp.dot()` and `wp.cross()` were fused on Metal only.
+`sqrt()` is `metal::precise::sqrt()`, since the default one was off by up to 2 ulp for a
+quarter of 200,000 random arguments, and `wp.length()` and `wp.normalize()` with it. With both,
+sums, products, quotients, square roots, `wp.dot()`, `wp.cross()`, `wp.length()`,
+`wp.normalize()`, the product of a matrix and a vector, and `wp.quat_rotate()` gave equal bits
+on both devices for 200,000 random arguments each. `sin`, `cos`, `acos`, `atan2`, and `exp`
+still differ by up to 4 ulp and `pow` by up to 29. An environment step of the MicroDuck task
+with 4,096 environments took 78.3 and 78.4 ms with the header as it was, 79.2 and 80.0 ms
+with the precise square root and the constructors below, and 77.5 ms with contraction off as
+well: differences within what two runs of one setting differ by.
+
+The default constructors of `vec_t` and `mat_t` are defaulted. `vec_t()` is then still zero,
+while a variable that generated code declares and assigns later is not filled with zeros
+first, as its scalars never were, see [GPU compiler defects](#gpu-compiler-defects).
+
 Which functions the header needs was decided by compiling the kernels of MuJoCo Warp, not by
 porting the native headers wholesale, see [Alternatives Considered](#alternatives-considered).
 
@@ -653,6 +670,20 @@ out[0] = b[0];
 In generated code the same showed for a local vector of 47 or more components that is filled
 in a run-time loop and then stored into an array.
 
+**Reads with a variable index miss what a copy stored after a zero fill.** In the convex
+collisions of MuJoCo Warp a function that receives a struct by value reads a four-component
+integer vector of it at an index known only at run time. Generated code copies the vector into
+a temporary first, which it declares at the top of the function, where the default constructor
+filled it with zeros. The read returned 0, while a read of the same temporary with a constant
+index returned the value. The output of the front end is in order: the fill, the stores of the
+elements with constant indices, and the load with the variable index follow each other in one
+block. The temporaries of the caller were read right, and so were the temporaries of the same
+function that hold 4x3 matrices. Unlike the three above, this one was not reduced to a small
+program and not reported: the same functions give the right values in a small kernel, with 35
+thread-local arrays where the failing one has 936. Without the zero fill every read was right.
+With the fill and the read written as a loop of comparisons, one temporary of five still read
+0, so a constant trip count does not protect a loop either.
+
 **The compiler service crashes** for one chain of out-of-line 6x6 matrix functions.
 
 The backend keeps generated code away from these cases:
@@ -665,16 +696,32 @@ The backend keeps generated code away from these cases:
 - No function receives a thread-local array through memory. `#pragma clang attribute
   push(__attribute__((always_inline)), apply_to = function)` covers `metal_builtin.h`, and
   `ModuleBuilder._codegen_metal()` wraps in the same pragma each generated function that takes or
-  returns a tile, or a vector or matrix of more than 16 components, directly or inside a struct.
-  A struct of many small members is not affected: one with 24 three-component vectors arrives
-  intact by value however it was written. `WP_NOINLINE` expands to nothing so that
+  returns a tile or a value of more than 16 components, where a struct counts with all that it
+  holds. A struct with 24 three-component vectors arrived intact by value however it was
+  written, but MuJoCo Warp's `GJKResult`, 55 scalars of which three 4x3 matrices are the
+  largest members, came back wrong from functions that stayed out of line: two meshes that
+  overlap by 0.107 got a distance of 0. Small kernels with a struct of that shape gave the
+  right values under either rule, so that test of MuJoCo Warp is the check for this one.
+  `WP_NOINLINE` expands to nothing so that
   `@wp.func(inline=False)` cannot conflict with the pragma. Generated functions return several
   values through references that they only write, which is not affected either.
 - Vectors and matrices of more than 32 components are rejected. Tiles are larger, and are read
   and written through the loops of `metal_builtin.h`, whose trip counts are constant.
+- A variable that generated code only declares is not filled with zeros, because the default
+  constructors of `vec_t` and `mat_t` are defaulted. Generated code assigns a temporary before
+  it reads it. `vec_t()` and `mat_t()` are still zero, and the locals of `metal_builtin.h` are
+  initialized with `{}`.
 
 These avoid the conditions under which the defects were seen, not a known root cause. Neither
-the loop pragma nor the inlining changes the step time of the MuJoCo Warp models measurably.
+the loop pragma nor the inlining changes the step time of the MuJoCo Warp models measurably,
+and `collision_driver_test` of MuJoCo Warp, which compiles a kernel for each test, took 149 s
+before a struct counted with all that it holds and 103 to 111 s after.
+
+The program above for reads with a constant index returned the right value for 33, 47, and 64
+elements when it was run again for this stage, on the same machine and system version, so the
+limit of 32 components may no longer be needed. Whether it is can only be told by running the
+kernels that the limit rejects, since the defect of this stage shows that a small program
+passes where a large kernel fails.
 
 ### References
 
@@ -1558,6 +1605,17 @@ tests of a capsule, a box, or a mesh against a mesh, and of a cylinder against a
 one contact where two or four are expected, two meshes that overlap by 0.107 get a distance
 of 0, and one distance is 7e-8 off where 5e-8 is allowed.
 
+Those 12 had three causes, see [GPU compiler defects](#gpu-compiler-defects) and
+[Vectors, matrices, quaternions, and structs](#vectors-matrices-quaternions-and-structs). The
+distance of 0 came from the struct that out-of-line functions returned. The ten tests with one
+contact read 0 for the vertex indices of the simplex, with a variable index after a zero fill,
+so the search for a second contact started from the wrong face. The distance that was 7e-8 off
+is equal to that of the CPU with the precise square root. After the three changes the 32
+modules ran again in 16 minutes, with the loop limit and without a process that waited: 1,569
+of 2,657 tests passed, 40 of them skipped, with 1,068 failures on Metal only, every one of
+them an error from the list above, and the same 27 on the CPU as well. The five models of the
+gate pass as before.
+
 ## Later stages
 
 - **Tile kernels.** The tile functions that have no version for blocks of several threads, of
@@ -1599,7 +1657,6 @@ of 0, and one distance is 7e-8 off where 5e-8 is allowed.
 - **Reverse mode.** Needs structured replacements for the `goto` in replay and reverse code.
 - **Kernels that do not end.** The [loop limit](#loop-limit) is off unless it is set, and it
   does not count the loops of `metal_builtin.h` and of native snippets.
-- **MuJoCo Warp.** The 12 tests whose results differ from the CPU, all in the convex
-  collisions, and an error that names the cause when a kernel in blocks of one thread passes a
+- **MuJoCo Warp.** An error that names the cause when a kernel in blocks of one thread passes a
   tile to a function, see [Testing Strategy](#testing-strategy).
 - **Build.** The CMake build does not compile `metal.mm` yet and gets the stubs.

@@ -287,6 +287,68 @@ def struct_kernel(sphere: Sphere, points: wp.array[wp.vec3], out: wp.array[float
     out[i] = sphere_distance(sphere, points[i]) + sphere_distance(scaled, points[i])
 
 
+mat43 = wp.types.matrix(shape=(4, 3), dtype=float)
+
+
+@wp.struct
+class Simplex:
+    count: int
+    points: mat43
+    first: mat43
+    second: mat43
+    index: wp.vec4i
+    unused: wp.vec4i
+
+
+@wp.func
+def simplex_of(vert: wp.array[wp.vec3], vert_index: wp.array[int], start: int, count: int) -> Simplex:
+    first = mat43()
+    second = mat43()
+    index = wp.vec4i()
+    for k in range(count):
+        first[k] = vert[start + 2 * k]
+        second[k] = vert[start + 2 * k + 1]
+        index[k] = vert_index[start + 2 * k]
+    simplex = Simplex()
+    simplex.count = count
+    simplex.first = first
+    simplex.second = second
+    simplex.points = first - second
+    simplex.index = index
+    return simplex
+
+
+@wp.func
+def simplex_corner(simplex: Simplex, corner: int):
+    return simplex.points[corner], simplex.index[corner] + simplex.unused[corner]
+
+
+@wp.kernel
+def simplex_kernel(
+    vert: wp.array[wp.vec3],
+    vert_index: wp.array[int],
+    count: int,
+    points: wp.array2d[wp.vec3],
+    index: wp.array2d[int],
+):
+    i = wp.tid()
+    simplex = simplex_of(vert, vert_index, i, count)
+    last = wp.where(simplex.count > 1, simplex.count - 1, 0)
+    first_point, first_index = simplex_corner(simplex, 0)
+    last_point, last_index = simplex_corner(simplex, last)
+    points[i, 0] = first_point
+    points[i, 1] = last_point
+    index[i, 0] = first_index
+    index[i, 1] = last_index
+
+
+@wp.kernel
+def sqrt_kernel(x: wp.array[float], v: wp.array[wp.vec3], roots: wp.array[float], lengths: wp.array[float]):
+    i = wp.tid()
+    roots[i] = wp.sqrt(x[i])
+    lengths[i] = wp.length(v[i])
+
+
 @wp.kernel
 def printf_kernel(out: wp.array[int]):
     i = wp.tid()
@@ -963,6 +1025,46 @@ class TestMetal(unittest.TestCase):
 
         cpu, metal = run_on_cpu_and_metal(run)
         np.testing.assert_allclose(metal, cpu, rtol=1e-5, atol=1e-5)
+
+    def test_struct_of_many_components(self):
+        """A struct of small members with many components in all is passed like a value of many components.
+
+        Its vectors and matrices are zero until they are assigned, and a read with a variable index sees what a
+        copy of the struct stored.
+        """
+        rng = np.random.default_rng(42)
+        vert = rng.standard_normal((N + 8, 3)).astype(np.float32)
+        vert_index = rng.integers(1, 100, N + 8).astype(np.int32)
+
+        def run(device):
+            points = wp.zeros((N, 2), dtype=wp.vec3, device=device)
+            index = wp.zeros((N, 2), dtype=int, device=device)
+            inputs = [wp.array(vert, dtype=wp.vec3, device=device), wp.array(vert_index, device=device), 3]
+            wp.launch(simplex_kernel, dim=N, inputs=inputs, outputs=[points, index], device=device)
+            return points.numpy(), index.numpy()
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        i = np.arange(N)
+        expected_points = np.stack([vert[i] - vert[i + 1], vert[i + 4] - vert[i + 5]], axis=1)
+        expected_index = vert_index[i[:, None] + [0, 4]]
+        for cpu_output, metal_output, expected in zip(cpu, metal, (expected_points, expected_index), strict=True):
+            np.testing.assert_array_equal(metal_output, cpu_output)
+            np.testing.assert_array_equal(metal_output, expected)
+
+    def test_sqrt_is_correctly_rounded(self):
+        rng = np.random.default_rng(42)
+        x = rng.uniform(0.0, 100.0, N).astype(np.float32)
+        v = rng.standard_normal((N, 3)).astype(np.float32)
+
+        def run(device):
+            outputs = [wp.zeros(N, dtype=float, device=device) for _ in range(2)]
+            inputs = [wp.array(x, dtype=float, device=device), wp.array(v, dtype=wp.vec3, device=device)]
+            wp.launch(sqrt_kernel, dim=N, inputs=inputs, outputs=outputs, device=device)
+            return [output.numpy() for output in outputs]
+
+        cpu, metal = run_on_cpu_and_metal(run)
+        np.testing.assert_array_equal(metal[0], np.sqrt(x))
+        np.testing.assert_array_equal(metal[1], cpu[1])
 
     def test_printf_is_dropped(self):
         """wp.printf() compiles to nothing on Metal, so a kernel that contains it still runs."""
